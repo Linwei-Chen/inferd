@@ -1,5 +1,7 @@
 # GLM-5.3-Flash
 
+This experimental branch records a partial integration. See the [validation and known limits](GLM-PORT-STATUS.md) before running the full checkpoint over HTTP.
+
 Inferd loads the `glm5_next` oQ4e MLX checkpoint directly into Metal buffers. The weight loader checks the affine group size and bit width on each tensor. The checkpoint can include 4-bit and 8-bit matrices, BF16 weights, and the native MTP head.
 
 ## Start the server
