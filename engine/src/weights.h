@@ -195,7 +195,7 @@ struct Checkpoint {
 
   BufRef load(Gpu& g, const std::string& name) const {
     auto& ti = info(name);
-    id<MTLBuffer> b = g.alloc(ti.nbytes);
+    id<MTLBuffer> b = g.alloc_weight(ti.nbytes);
     read_into(ti, b.contents, b.length);
     return BufRef(b);
   }
@@ -283,7 +283,7 @@ inline QLinear load_qlinear(Gpu& g, const Checkpoint& ck, const std::vector<std:
       q.N += n;
       bytes += w.nbytes;
     }
-    q.wq = BufRef(g.alloc(bytes));
+    q.wq = BufRef(g.alloc_weight(bytes));
     size_t o = 0;
     for (auto& p : prefixes) {
       auto& w = ck.info(p + ".weight");
@@ -321,7 +321,7 @@ inline QLinear load_qlinear(Gpu& g, const Checkpoint& ck, const std::vector<std:
     wq_bytes += w.nbytes;
     s_bytes += ck.info(p + ".scales").nbytes;
   }
-  id<MTLBuffer> buf = g.alloc(wq_bytes + 2 * s_bytes);
+  id<MTLBuffer> buf = g.alloc_weight(wq_bytes + 2 * s_bytes);
   q.wq = BufRef(buf, 0);
   q.s = BufRef(buf, wq_bytes);
   q.b = BufRef(buf, wq_bytes + s_bytes);

@@ -4,7 +4,8 @@
 #             can tell different images apart; inferd takes these rows' embeddings from `embeds`),
 #   embeds  - bf16 [n_image_tokens, hidden] image features in prompt order,
 #   mrope   - interleaved M-RoPE positions [L, 3] (t, h, w), and rope_delta for the generated tokens.
-import base64, glob, hashlib, io, json, types, urllib.request
+import base64, hashlib, io, json, types, urllib.request
+from pathlib import Path
 
 import mlx.core as mx
 # Keep MLX's buffer cache small: the vision tower shares the GPU with inferd, whose KV pool is sized to the budget
@@ -139,25 +140,47 @@ def has_images(messages):
 class Vision:
     def __init__(self, model_dir):
         raw = json.load(open(f"{model_dir}/config.json"))
-        self.cfg = qcfg.ModelConfig.from_dict(raw)
-        vc = self.cfg.vision_config
-        if isinstance(vc, dict):
-            vc = qcfg.VisionConfig.from_dict(vc)
-            self.cfg.vision_config = vc
+        self.glm = raw.get("model_type") == "glm5_next"
+        if self.glm:
+            from mlx_vlm.models.glm5_next.config import VisionConfig
+            from mlx_vlm.models.glm5_next.processing import Glm5NextProcessor
+            from mlx_vlm.models.glm5_next.vision import VisionModel
+            vc = VisionConfig.from_dict(raw["vision_config"])
+            self.model = VisionModel(vc)
+            self.proc = Glm5NextProcessor.from_pretrained(model_dir, trust_remote_code=False)
+            prefixes = ("vision_model.", "vision_tower.", "model.visual.")
+        else:
+            self.cfg = qcfg.ModelConfig.from_dict(raw)
+            vc = self.cfg.vision_config
+            if isinstance(vc, dict):
+                vc = qcfg.VisionConfig.from_dict(vc)
+                self.cfg.vision_config = vc
+            self.model = qvis.VisionModel(vc)
+            self.proc = AutoProcessor.from_pretrained(model_dir)
+            self.rope = types.SimpleNamespace(config=self.cfg)
+            prefixes = ("vision_tower.",)
         self.vocab = raw.get("text_config", raw)["vocab_size"]
-        self.model = qvis.VisionModel(vc)
+        self.merge = vc.spatial_merge_size ** 2
+        root = Path(model_dir)
+        shards = set()
+        for index in root.glob("*.index.json"):
+            for name, file in json.loads(index.read_text()).get("weight_map", {}).items():
+                if name.startswith(prefixes):
+                    shards.add(root / file)
+        if not shards:
+            shards = set(root.glob("*.safetensors"))
         w = {}
-        for f in glob.glob(f"{model_dir}/*.safetensors"):
-            for k, v in mx.load(f).items():
-                if k.startswith("vision_tower."):
-                    w[k.removeprefix("vision_tower.")] = v
+        for f in sorted(shards):
+            for k, v in mx.load(str(f)).items():
+                for prefix in prefixes:
+                    if k.startswith(prefix):
+                        w[k.removeprefix(prefix)] = v
+                        break
         if hasattr(self.model, "sanitize"):
             w = self.model.sanitize(w)
         self.model.load_weights(list(w.items()))
         mx.eval(self.model.parameters())
-        self.proc = AutoProcessor.from_pretrained(model_dir)
         self.image_token = raw["image_token_id"]
-        self.rope = types.SimpleNamespace(config=self.cfg)
         try:
             ip = self.proc.image_processor.to_dict()
         except Exception:
@@ -186,28 +209,38 @@ class Vision:
                 m = dict(m, content=parts)
             msgs.append(m)
         text = self.proc.apply_chat_template(msgs, tools=tools, add_generation_prompt=True, tokenize=False, **template_kw)
+        if self.glm and template_kw.get("enable_thinking") is False and text.endswith("<think>"):
+            text += "</think>"
         enc = self.proc(text=[text], images=images, return_tensors="np")
         ids = np.array(enc["input_ids"])[0].astype(np.int64)
         grid_np = np.array(enc["image_grid_thw"])
         grid = mx.array(grid_np)
-        feats, _ = self.model(mx.array(np.array(enc["pixel_values"])), grid)
-        feats = feats.astype(mx.bfloat16)
-        pos, delta = qlang.LanguageModel.get_rope_index(self.rope, mx.array(ids[None]), grid, None, None)
-        mx.eval(feats, pos, delta)
+        pixels = mx.array(np.array(enc["pixel_values"]))
+        if self.glm:
+            feats = self.model(pixels.astype(self.model.patch_embed.proj.weight.dtype), grid).astype(mx.bfloat16)
+            mx.eval(feats)
+            mrope, rope_delta = [], 0
+        else:
+            feats, _ = self.model(pixels, grid)
+            feats = feats.astype(mx.bfloat16)
+            pos, delta = qlang.LanguageModel.get_rope_index(self.rope, mx.array(ids[None]), grid, None, None)
+            mx.eval(feats, pos, delta)
+            mrope = np.array(pos)[:, 0, :].T.reshape(-1).astype(int).tolist()
+            rope_delta = int(np.array(delta).reshape(-1)[0])
         # Content-keyed ids for the pad rows: image k's tokens -> image_keys(full identity of image k), so the prefix
         # cache (which matches token ids) tells images apart by their full content, size and preprocessing.
         tokens = ids.copy()
-        merge = self.cfg.vision_config.spatial_merge_size ** 2
         pads = np.flatnonzero(ids == self.image_token)
         if len(grid_np) != len(images):
             raise ValueError(f"processor returned {len(grid_np)} image grids for {len(images)} images")
         start = 0
         for k, g in enumerate(grid_np):
-            n = int(np.prod(g)) // merge
+            n = int(np.prod(g)) // self.merge
             if start + n > len(pads):
                 raise ValueError("image pad tokens do not match the image grids")
             tokens[pads[start:start + n]] = image_keys(image_identity(images[k], g, self.prep_digest), n, self.vocab)
             start += n
         emb = np.array(feats.view(mx.uint16)).astype("<u2").tobytes()
-        mrope = np.array(pos)[:, 0, :].T.reshape(-1).astype(int).tolist()  # [L, 3] flattened
-        return tokens.tolist(), emb, mrope, int(np.array(delta).reshape(-1)[0])
+        if self.glm and (start != len(pads) or feats.shape[0] != len(pads)):
+            raise ValueError("image embeddings do not match the image pad tokens")
+        return tokens.tolist(), emb, mrope, rope_delta

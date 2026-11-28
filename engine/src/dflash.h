@@ -14,9 +14,10 @@ struct DqkArgs { int Hq, Hkv, D, ring, in_stride, with_q; float eps, theta; };
 struct DattnArgs { int Hq, Hkv, D, ring, window, splits, chunk; float scale; int seg; };
 struct GatherArgs { int cols; };
 
-struct Drafter {
+template <class Target>
+struct DrafterFor {
   Gpu& g;
-  Qwen35& tgt;
+  Target& tgt;
   int H, I, Hq, Hkv, D, nl, block, trained_block, window, ring, mask_id;
   float eps, theta;
   std::vector<int> target_layers;
@@ -48,7 +49,7 @@ struct Drafter {
   // dflt: the widest block without DRAFT_BLOCK (kMaxBlock; MoE targets 8, see the Scheduler constructor)
   static int env_block(int dflt = kMaxBlock) { return std::clamp(getenv("DRAFT_BLOCK") ? atoi(getenv("DRAFT_BLOCK")) : dflt, 2, kMaxBlock); }
   int max_rows = 0;  // block rows the scratch holds: tgt.spec_rows when set (the scheduler's cap), else max_seqs x kMaxBlock
-  Drafter(Gpu& g, Qwen35& tgt, const Checkpoint& ck) : g(g), tgt(tgt) {
+  DrafterFor(Gpu& g, Target& tgt, const Checkpoint& ck) : g(g), tgt(tgt) {
     const size_t mem0 = g.dev.currentAllocatedSize;
     const json::Value& c = ck.config;
     H = c["hidden_size"].i();
@@ -82,8 +83,10 @@ struct Drafter {
     const int qb = getenv("DRAFT_BITS") ? atoi(getenv("DRAFT_BITS")) : 4;
     fc = load_qlinear_bf16_q8(g, ck, {"fc.weight"});
     hproj = load_qlinear_bf16_q8(g, ck, {"candidate_selector.hidden_projection.weight"});
-    tgt.flip({&fc, &hproj});
-    tgt.reserve_a8(fc.K);  // fc's K (target layers x hidden) is wider than any target GEMM's W4A8 scratch
+    if constexpr (requires { tgt.flip({&fc, &hproj}); }) {
+      tgt.flip({&fc, &hproj});
+      tgt.reserve_a8(fc.K);  // fc's K (target layers x hidden) is wider than any target GEMM's W4A8 scratch
+    }
     hidden_norm = ck.load(g, "hidden_norm.weight");
     norm = ck.load(g, "norm.weight");
     pred_cb = ck.load(g, "candidate_selector.predecessor_codebook");
@@ -104,7 +107,8 @@ struct Drafter {
       ly.o = load_qlinear_bf16_q8(g, ck, {p + "self_attn.o_proj.weight"}, qb);
       ly.gate_up = load_qlinear_bf16_q8(g, ck, {p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"}, qb);
       ly.down = load_qlinear_bf16_q8(g, ck, {p + "mlp.down_proj.weight"}, qb);
-      tgt.flip({&ly.kp_attn, &ly.kp_mlp, &ly.qkv, &ly.o, &ly.gate_up, &ly.down});
+      if constexpr (requires { tgt.flip({&ly.kp_attn}); })
+        tgt.flip({&ly.kp_attn, &ly.kp_mlp, &ly.qkv, &ly.o, &ly.gate_up, &ly.down});
       layers.push_back(ly);
       kr.push_back(g.alloc((size_t)tgt.n_slots * slot_ring_bytes()));
       vr.push_back(g.alloc((size_t)tgt.n_slots * slot_ring_bytes()));
@@ -363,3 +367,5 @@ struct Drafter {
     }
   }
 };
+
+using Drafter = DrafterFor<Qwen35>;

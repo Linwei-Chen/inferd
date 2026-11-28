@@ -8,6 +8,8 @@
 #include <unordered_map>
 #include <string>
 #include <chrono>
+#include <stdexcept>
+#include <vector>
 
 struct Gpu {
   id<MTLDevice> dev;
@@ -15,13 +17,17 @@ struct Gpu {
   id<MTLLibrary> lib;
   std::map<std::string, id<MTLComputePipelineState>> psos;
   id<MTLResidencySet> resident = nil;  // every buffer, attached to the queue (RESIDENCY=1; default none)
+  std::vector<id<MTLResidencySet>> weight_residency;
+  size_t weight_group_bytes = 0;
+  bool loading_resident_weights = false;
+  std::chrono::steady_clock::time_point next_weight_refresh;
   int cores = 80;  // GPU cores (IORegistry AGXAccelerator "gpu-core-count"); M6 12, M5 Pro 20, M5 Ultra 80
   // GPU neural accelerators (Apple10 family: M5 and later). Without them (M4 Pro, 2026-11-01) MLX's NAX kernels we
   // vendor (mlx_qmm, mlx_attn) compute wrong results at prefill sizes, so callers route around them. NAX_GPU=0/1
   // overrides the detection.
   bool nax = true;
 
-  explicit Gpu(const std::string& metallib) {
+  explicit Gpu(const std::string& metallib, NSString* runtime_source = nil) {
     dev = MTLCreateSystemDefaultDevice();
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"));
     if (svc) {
@@ -45,8 +51,15 @@ struct Gpu {
       resident = [dev newResidencySetWithDescriptor:d error:&err];
       if (resident) { [resident requestResidency]; [queue addResidencySet:resident]; }
     }
-    lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:metallib.c_str()]] error:&err];
-    if (!lib) { fprintf(stderr, "metallib %s: %s\n", metallib.c_str(), err.localizedDescription.UTF8String); exit(1); }
+    if (runtime_source) {
+      MTLCompileOptions* options = [MTLCompileOptions new];
+      options.languageVersion = MTLLanguageVersion4_0;
+      options.mathMode = MTLMathModeSafe;
+      lib = [dev newLibraryWithSource:runtime_source options:options error:&err];
+    } else {
+      lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:metallib.c_str()]] error:&err];
+    }
+    if (!lib) { fprintf(stderr, "Metal library %s: %s\n", metallib.c_str(), err.localizedDescription.UTF8String); exit(1); }
   }
 
   // Pipeline creations so far and the time spent in them (the warm-up reports these; PSO_LOG=1 logs each one).
@@ -129,6 +142,50 @@ struct Gpu {
       fprintf(stderr, "alloc %.1f MiB (total %.2f GiB)\n", bytes / 1048576.0, dev.currentAllocatedSize / 1073741824.0);
     if (resident) { [resident addAllocation:b]; [resident commit]; }
     return b;
+  }
+
+  void begin_weight_residency() {
+    if (resident) {
+      [queue removeResidencySet:resident];
+      [resident endResidency];
+      resident = nil;
+    }
+    loading_resident_weights = true;
+    next_weight_refresh = std::chrono::steady_clock::now();
+  }
+
+  id<MTLBuffer> alloc_weight(size_t bytes) {
+    id<MTLBuffer> buffer = alloc(bytes);
+    if (!loading_resident_weights) return buffer;
+    // 保持每组可独立驻留，并在长时间的 CPU 读盘期间续期。构建完成后才挂到 GPU 队列。
+    constexpr size_t group_limit = 8ull << 30;
+    if (weight_residency.empty() || weight_group_bytes + buffer.allocatedSize > group_limit) {
+      NSError* error = nil;
+      auto* desc = [MTLResidencySetDescriptor new];
+      id<MTLResidencySet> set = [dev newResidencySetWithDescriptor:desc error:&error];
+      if (!set) throw std::runtime_error(error ? error.localizedDescription.UTF8String : "cannot create weight residency set");
+      [set requestResidency];
+      weight_residency.push_back(set);
+      weight_group_bytes = 0;
+    }
+    auto set = weight_residency.back();
+    [set addAllocation:buffer];
+    [set commit];
+    weight_group_bytes += buffer.allocatedSize;
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= next_weight_refresh) {
+      for (auto group : weight_residency) [group requestResidency];
+      next_weight_refresh = now + std::chrono::seconds(1);
+    }
+    return buffer;
+  }
+
+  void finish_weight_residency() {
+    loading_resident_weights = false;
+    for (auto group : weight_residency) {
+      [group requestResidency];
+      [queue addResidencySet:group];
+    }
   }
 };
 

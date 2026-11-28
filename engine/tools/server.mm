@@ -35,7 +35,7 @@
 #include <list>
 #include <mutex>
 #include <thread>
-#include "../src/scheduler.h"
+#include "../src/glm5_next_server.h"
 #include "../src/protocol.h"
 
 // Image features arrive as base64 little-endian bf16. Strict (Codex review 2026-11-03, R03): anything but the alphabet
@@ -249,6 +249,327 @@ static const std::vector<json::Value>& arr_field(const json::Value& v, const cha
   return v[k].a;
 }
 
+template <class Sch>
+static int serve_engine(Sch& sch, const char* socket_path, int vocab, sigset_t term,
+                        size_t max_out, double out_stall) {
+  // Shutdown: with a persistent SSD tier, write every cached context it lacks first, so a restart resumes them.
+  std::thread([&sch, term] {
+    int sig = 0;
+    sigwait(&term, &sig);
+    stopping = true;
+    std::lock_guard<std::mutex> l(sch_mu);
+    if (sch.spill && sch.spill->persist) {
+      auto t0 = std::chrono::steady_clock::now();
+      size_t n = sch.spill_all();
+      printf("inferd: flushed %zu contexts to the SSD tier in %.1f s (%zu on disk, %.1f GiB)\n", n,
+             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), sch.spill->entries.size(),
+             sch.spill->used / 1073741824.0);
+    }
+    fflush(stdout);
+    fflush(stderr);
+    _exit(0);
+  }).detach();
+
+  unlink(socket_path);
+  int ls = socket(AF_UNIX, SOCK_STREAM, 0);
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  strncpy(addr.sun_path, socket_path, sizeof addr.sun_path - 1);
+  if (bind(ls, (sockaddr*)&addr, sizeof addr) || listen(ls, 4)) { perror("socket"); return 1; }
+  chmod(socket_path, 0600);  // the engine socket is for this user only (Codex review F13)
+  printf("inferd: listening on %s\n", socket_path);
+
+  for (;;) {
+    int fd = accept(ls, nullptr, nullptr);
+    if (fd < 0) continue;
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);  // writes never block the GPU loop (flush_out)
+    {
+      std::lock_guard<std::mutex> l(mu);
+      client_gone = false;
+      inbox.clear();
+      inbox_bytes = 0;
+    }
+    std::thread rd(reader, fd);
+    std::string out;
+    size_t out_off = 0;
+    uint64_t seen_sent = out_sent;
+    auto out_progress = std::chrono::steady_clock::now();
+    sch.emit = [&](const Event& e) {
+      char b[384];
+      if (!e.done && e.extra.empty()) {
+        snprintf(b, sizeof b, "{\"id\":%llu,\"t\":[%d]}\n", (unsigned long long)e.id, e.tokens[0]);
+      } else if (!e.done) {  // a token with logprobs (",\"lp\":[...]")
+        snprintf(b, sizeof b, "{\"id\":%llu,\"t\":[%d]", (unsigned long long)e.id, e.tokens[0]);
+        out += b;
+        out += e.extra;
+        snprintf(b, sizeof b, "}\n");
+      } else {
+        snprintf(b, sizeof b, "{\"id\":%llu,\"done\":%s,\"p\":%d,\"c\":%d,\"cached\":%d",
+                 (unsigned long long)e.id, Sch::jstr(e.reason).c_str(), e.prompt_tokens, e.completion_tokens, e.cached_tokens);
+        out += b;
+        out += e.extra;
+        snprintf(b, sizeof b, "}\n");
+      }
+      out += b;
+    };
+    for (;;) {
+      std::deque<Msg> msgs;
+      bool gone;
+      {
+        std::unique_lock<std::mutex> l(mu);
+        if (sch.idle() && out.empty()) cv.wait(l, [] { return !inbox.empty() || client_gone; });
+        else if (sch.idle()) cv.wait_for(l, std::chrono::milliseconds(20), [] { return !inbox.empty() || client_gone; });
+        msgs.swap(inbox);
+        inbox_bytes = 0;
+        gone = client_gone;
+      }
+      while (stopping) std::this_thread::sleep_for(std::chrono::seconds(1));  // the shutdown thread owns it now
+      std::lock_guard<std::mutex> sl(sch_mu);
+      for (auto& msg : msgs) try {  // a malformed field fails its request, never the engine (strict json.h throws)
+        if (!msg.reject.empty()) {  // refused by the reader (R02)
+          if (msg.reject_id) sch.emit(Event{msg.reject_id, {}, true, msg.reject, 0, 0, 0});
+          continue;
+        }
+        const json::Value& v = msg.v;
+        uint64_t id = (uint64_t)v["id"].i64();
+        if (v["op"].s == "cancel") { sch.cancel(id); continue; }
+        {  // agent contexts and sessions (Scheduler: "Agent contexts and sessions")
+          const std::string& op = v["op"].s;
+          std::string why, extra;
+          if (op == "ctx_drop") why = sch.ctx_drop(str_field(v, "ctx"));
+          else if (op == "ctx_offload") why = sch.ctx_offload(str_field(v, "ctx"));
+          else if (op == "session_drop") why = sch.session_drop(str_field(v, "session"), false);
+          else if (op == "session_offload") why = sch.session_drop(str_field(v, "session"), true);
+          else if (op == "stats") why = "ok";
+          if (!why.empty()) {
+            extra = ",\"stats\":" + sch.stats_json();
+            out += "{\"id\":" + std::to_string(id) + ",\"done\":" + Sch::jstr(why) + extra + "}\n";
+            continue;
+          }
+        }
+        if (v["op"].s == "vocab") {  // structured output: the vocabulary as bytes (src/grammar.h)
+          auto vb = std::make_shared<gram::Vocab>();
+          for (auto& h : v["hex"].a) {
+            std::string b;
+            for (size_t k = 0; k + 1 < h.s.size(); k += 2) b += (char)strtol(h.s.substr(k, 2).c_str(), nullptr, 16);
+            vb->bytes.push_back(std::move(b));
+          }
+          vb->text.assign(vb->bytes.size(), 1);
+          for (auto& t : v["special"].a) if (t.i() >= 0 && t.i() < (int)vb->text.size()) vb->text[t.i()] = 0;
+          gram::vocab() = vb;
+          printf("inferd: vocabulary for structured output: %zu tokens\n", vb->bytes.size());
+          continue;
+        }
+        if (v.has("op") && v["op"].s != "gen") throw std::runtime_error("unknown op");
+        // Typed fields (R03); ranges and token ids are checked by Scheduler::submit (Scheduler::invalid).
+        Request r;
+        r.id = id;
+        if (!v.has("tokens")) throw std::runtime_error("tokens missing");
+        for (auto& t : arr_field(v, "tokens")) r.prompt.push_back(t.i());
+        if (v.has("max_tokens")) r.max_tokens = v["max_tokens"].i();
+        if (v.has("temperature")) r.temperature = (float)num_field(v, "temperature", 0, 1e4);
+        if (v.has("top_p")) r.top_p = (float)num_field(v, "top_p", 0, 1);
+        if (v.has("top_k")) r.top_k = v["top_k"].i();
+        if (v.has("spec_truncate")) r.spec_truncate = v["spec_truncate"].i() != 0;  // opt-in approximation (R03)
+        if (v.has("seed")) { r.seed = (uint64_t)v["seed"].i64(); r.has_seed = true; }
+        if (v.has("max_context")) r.max_context = v["max_context"].i();
+        if (v.has("priority")) r.priority = std::clamp(v["priority"].i(), -10, 10);  // a bounded scale (Codex R06)
+        for (auto& t : arr_field(v, "stop")) r.stop_ids.push_back(t.i());
+        for (auto& t : arr_field(v, "snap_at")) r.snap_hints.push_back(t.i());
+        if (v.has("gen_snap")) r.gen_snap = v["gen_snap"].i() != 0;  // decode snapshots (Scheduler::snap_gen)
+        // OpenAI / vLLM extras (Request: processing on the host sampler, logprobs); ranges checked by invalid()
+        if (v.has("presence_penalty")) r.presence_penalty = (float)num_field(v, "presence_penalty", -2, 2);
+        if (v.has("frequency_penalty")) r.frequency_penalty = (float)num_field(v, "frequency_penalty", -2, 2);
+        if (v.has("repetition_penalty")) r.repetition_penalty = (float)num_field(v, "repetition_penalty", 1e-3, 100);
+        if (v.has("min_p")) r.min_p = (float)num_field(v, "min_p", 0, 1);
+        if (v.has("min_tokens")) r.min_tokens = v["min_tokens"].i();
+        if (v.has("logprobs")) r.logprobs = v["logprobs"].i();
+        for (auto& e : arr_field(v, "logit_bias")) {  // [[id, bias], ...]
+          if (e.type != json::Value::Arr || e.a.size() != 2 || e.a[1].type != json::Value::Num)
+            throw std::runtime_error("logit_bias must be [[id, bias], ...]");
+          r.logit_bias.push_back({e.a[0].i(), (float)e.a[1].n});
+        }
+        if (v.has("ctx")) {  // save a context: compute, snapshot, register (no output)
+          r.prefill_only = true;
+          r.ctx_name = str_field(v, "ctx");
+          r.ctx_pin = v.has("pin") && v["pin"].i() != 0;
+          r.ctx_ssd = v.has("ssd") && v["ssd"].i() != 0;
+        }
+        if (v.has("session")) r.session = str_field(v, "session");
+        if (v.has("no_cache")) r.no_cache = v["no_cache"].i() != 0;
+        for (auto& t : arr_field(v, "mrope")) r.mrope.push_back(t.i());
+        if (v.has("rope_delta")) r.rope_delta = v["rope_delta"].i();
+        if (v.has("embeds")) r.embeds = base64_u16(str_field(v, "embeds", SIZE_MAX));
+        if (v.has("json_schema")) {  // structured output (src/grammar.h); a schema needs the "vocab" op first
+          if (!gram::vocab()) {
+            sch.emit(Event{id, {}, true, "error: json_schema needs the vocab op first", (int)r.prompt.size(), 0, 0});
+            continue;
+          }
+          if (!msg.grammar) {
+            sch.emit(Event{id, {}, true, "error: json_schema: " + msg.grammar_err, (int)r.prompt.size(), 0, 0});
+            continue;
+          }
+          const auto& g = msg.grammar;
+          const int think_end = v.has("think_end") ? v["think_end"].i() : -1;
+          if (think_end < -1 || think_end >= vocab) throw std::runtime_error("think_end out of range");
+          r.grammar = std::make_shared<gram::Matcher>(g, think_end);
+          if (!g->loose.empty() && getenv("INFERD_DEBUG")) {
+            fprintf(stderr, "id%llu json_schema: not enforced:", (unsigned long long)id);
+            for (auto& l : g->loose) fprintf(stderr, " [%s]", l.c_str());
+            fprintf(stderr, "\n");
+          }
+        }
+        sch.submit(std::move(r));
+      } catch (std::exception& ex) {
+        uint64_t eid = 0;
+        try { eid = (uint64_t)msg.v["id"].i64(); } catch (...) {}
+        fprintf(stderr, "bad request id%llu: %s\n", (unsigned long long)eid, ex.what());
+        std::string why = "error: bad request: " + plain(ex.what(), 140);  // plain text, as for json_schema errors
+        if (eid && msg.v["op"].s != "cancel" && msg.v["op"].s != "vocab") sch.emit(Event{eid, {}, true, why, 0, 0, 0});
+      }
+      if (!gone && !flush_out(fd, out, out_off)) gone = true;  // events go out around each step, never blocking it (R02)
+      if (!gone) {
+        @autoreleasepool { sch.step(); }
+        if (!flush_out(fd, out, out_off)) gone = true;
+        const auto now = std::chrono::steady_clock::now();
+        if (out.empty() || out_sent != seen_sent) out_progress = now, seen_sent = out_sent;
+        if (!gone && !out.empty() &&
+            (out.size() - out_off > max_out || std::chrono::duration<double>(now - out_progress).count() > out_stall)) {
+          fprintf(stderr, "inferd: client is not reading its events (%.1f MiB queued): dropping it, its requests cancelled\n",
+                  (out.size() - out_off) / 1048576.0);
+          gone = true;
+        }
+      }
+      if (gone) {
+        shutdown(fd, SHUT_RDWR);  // the reader returns; nothing more is written to this client
+        while (!sch.running.empty()) sch.finish(sch.running.size() - 1, "cancelled");
+        sch.waiting.clear();
+        break;
+      }
+    }
+    rd.join();
+    close(fd);
+    printf("inferd: client disconnected (%d cached prefix blocks, %d snapshots; %.2f tokens per spec cycle; %llu preempted)\n",
+           (int)sch.cache.nodes.size(), sch.snapshot_count,
+           sch.stat_cycles ? (double)sch.stat_committed / sch.stat_cycles : 0.0, (unsigned long long)sch.stat_preempted);
+    if (sch.stat_spec_sampled_rows || sch.stat_spec_refused)
+      printf("inferd: speculative sampling: %llu rows committed, %llu of them sampled on the host (nucleus beyond %d "
+             "candidates); %llu sampled requests not speculated (not exact on the GPU)\n",
+             (unsigned long long)sch.stat_spec_sampled_rows, (unsigned long long)sch.stat_spec_host_rows, sch.spec_candidates(),
+             (unsigned long long)sch.stat_spec_refused);
+    if (sch.stat_grammar_fix)
+      printf("inferd: structured output: %llu block tokens replaced by the grammar, %llu re-prefills\n",
+             (unsigned long long)sch.stat_grammar_fix, (unsigned long long)sch.stat_grammar_rollback);
+    if (sch.stat_copy_cycles)
+      printf("inferd: copy drafts: %llu cycles, %.2f tokens per copy cycle\n", (unsigned long long)sch.stat_copy_cycles,
+             (double)sch.stat_copy_committed / sch.stat_copy_cycles);
+    if (sch.stat_fill_cycles)
+      printf("inferd: fill rows: %llu spare verify rows in %llu cycles, %llu tokens committed from them\n",
+             (unsigned long long)sch.stat_fill_rows, (unsigned long long)sch.stat_fill_cycles,
+             (unsigned long long)sch.stat_fill_committed);
+    if (sch.spill)
+      printf("inferd: SSD tier: %llu spilled (%.1f GiB, %.1f s), %llu restored (%.1f GiB, %.1f s), %zu on disk\n",
+             (unsigned long long)sch.spill->n_spilled, sch.spill->bytes_w / 1073741824.0, sch.spill->spill_s,
+             (unsigned long long)sch.spill->n_restored, sch.spill->bytes_r / 1073741824.0, sch.spill->restore_s,
+             sch.spill->entries.size());
+  }
+}
+
+static int serve_glm(Gpu& g, const Checkpoint& ck, const char* path, sigset_t term, int streams,
+                     int step, double cache_gib, int snapshots, int context) {
+  using namespace glm5_next;
+  const Weights weights(ck);
+  const std::string drafter = getenv("DRAFT") ? getenv("DRAFT") : "";
+  const bool native_mtp = drafter == "mtp" || (drafter.empty() && getenv("MTP") && atoi(getenv("MTP")));
+  const bool external_draft = !drafter.empty() && drafter != "mtp" && drafter != "none";
+  if (native_mtp && !weights.shape.mtp) throw std::invalid_argument("GLM checkpoint has no MTP head");
+  if (external_draft && getenv("MTP") && atoi(getenv("MTP")))
+    throw std::invalid_argument("GLM MTP and DFlash2 are mutually exclusive");
+  auto draft = external_draft ? std::make_unique<Checkpoint>(drafter) : nullptr;
+  if (context > ck.config["text_config"]["max_position_embeddings"].i())
+    throw std::invalid_argument("GLM context exceeds checkpoint limit");
+  const int prefill = int(env_knob("PREFILL_STEP", 0, 0, 1 << 20));
+  const int verify_width = external_draft ? kMaxBlock : native_mtp ? 2 : 1;
+  const int rows = std::min(context, std::max(step, prefill)) + streams * verify_width;
+  if (prefill > context)
+    throw std::invalid_argument("GLM prefill step exceeds the context limit");
+  const int slots = streams + snapshots;
+  const bool kv8 = env_knob("KV8", 0, 0, 1);
+  if (env_knob("KV4", 0, 0, 1))
+    throw std::invalid_argument("GLM supports BF16 or int8 MLA storage; disable KV4");
+  const size_t block_size = ScheduledText::page_size(native_mtp, kv8);
+  const size_t min_blocks = (context + KV_BLOCK - 1) / KV_BLOCK + 1;
+  const size_t max_blocks = size_t(streams + snapshots) * min_blocks;
+  const double gib = 1073741824.0;
+  const bool vision = getenv("VISION") && atoi(getenv("VISION"));
+  const double margin = (env_knob_f("KV_MARGIN_GIB", 3, 1, 256) +
+                         env_knob_f("VISION_MARGIN_GIB", vision ? 3.0 : 0.0, 0, 256)) * gib;
+  // 保守覆盖按行分配的激活、索引分数以及 Metal 缓冲对齐；KDA 状态按实际几何计费。
+  const double scratch = double(rows) * ((1 << 20) + context) + (1 << 28);
+  const double state_slots = slots + ((native_mtp || external_draft) ? streams : 0);
+  const double states = state_slots * Shape::kda_layers * (SpillLayout::conv_bytes + SpillLayout::kda_bytes);
+  double draft_bytes = 0;
+  if (draft) {
+    for (const auto& [name, tensor] : draft->t) draft_bytes += tensor.nbytes;
+    // 草稿上下文最多五层，每层两套 BF16 环形缓存。
+    draft_bytes += state_slots * 5 * 2 * (2048 + kMaxBlock) * 8 * 128 * 2;
+  }
+  const double resident_weights = native_mtp ? weights.bytes : weights.trunk_bytes;
+  const double fit = g.dev.recommendedMaxWorkingSetSize - margin - resident_weights - draft_bytes - scratch - states;
+  const double capacity = cache_gib > 0 ? std::min(fit, cache_gib * gib) : fit;
+  if (capacity < min_blocks * double(block_size))
+    throw std::runtime_error("GLM weights, context and state slots exceed the working-set budget");
+  const int blocks = int(std::min<double>(max_blocks, capacity / block_size));
+  if (!getenv("INFERD_NOCACHE") || atoi(getenv("INFERD_NOCACHE"))) {
+    std::set<int> shards;
+    for (const auto& [name, tensor] : ck.t)
+      if (shards.insert(tensor.fd).second) fcntl(tensor.fd, F_NOCACHE, 1);
+  }
+  if (getenv("INFERD_DEBUG")) {
+    fprintf(stderr, "GLM launch budget (GiB): weights %.2f, page pool %.2f, state %.2f, scratch estimate %.2f, "
+                    "Metal recommended %.2f\n", resident_weights / gib, blocks * double(block_size) / gib,
+            states / gib, scratch / gib, g.dev.recommendedMaxWorkingSetSize / gib);
+  }
+  int layers = Shape::layers;
+#ifdef INFERD_TEST_GLM_LAYERS
+  static_assert(INFERD_TEST_GLM_LAYERS >= 5 && INFERD_TEST_GLM_LAYERS < Shape::layers);
+  layers = INFERD_TEST_GLM_LAYERS;
+  fprintf(stderr, "GLM test engine: %d/%d trunk layers; output is for integration tests only\n", layers, Shape::layers);
+#endif
+  if (!getenv("RESIDENCY") || atoi(getenv("RESIDENCY"))) g.begin_weight_residency();
+  ScheduledText model(g, ck, blocks, slots, rows, streams, context, draft.get(), native_mtp, layers, kv8);
+  g.finish_weight_residency();
+  glm5_next::Scheduler sch(model, g, streams, step, 1);
+  sch.ctx_limit = context;
+  sch.prefill_step = prefill;
+  std::unique_ptr<DiskTier> disk;
+  if (const char* dir = getenv("SPILL_DIR"); dir && *dir) {
+    const double quota = env_knob_f("SPILL_GIB", 64, 0, 1 << 20);
+    std::string identity = DiskTier::content_id(ck.dir) + (native_mtp ? "\nGLM MTP shifted v1" : "\nGLM trunk");
+    identity += "\nGLM prefill numerics " + std::to_string(model.prefill_tiles) + std::to_string(model.dsa_tiles) +
+                std::to_string(model.kda_tiles) + std::to_string(model.qa8_prefill);
+    if (draft) identity += "\nDFlash2 " + DiskTier::content_id(draft->dir) +
+                           " bits " + (getenv("DRAFT_BITS") ? getenv("DRAFT_BITS") : "4");
+    disk = std::make_unique<DiskTier>(model.spill_layout(), dir, quota, identity);
+    sch.spill = disk.get();
+    printf("inferd: GLM SSD tier, %zu recovered contexts\n", disk->n_recovered);
+  }
+  printf("inferd: GLM-5.3-Flash Metal, %d pages, %d active streams, %d state slots, context %d, %.2f GiB allocated\n",
+         blocks, streams, slots, context, g.dev.currentAllocatedSize / gib);
+  printf("inferd: GLM MLA cache %s, %zu bytes per page; DSA index BF16, KDA state FP32\n",
+         kv8 ? "INT8" : "BF16", model.kv_block_bytes());
+  printf("inferd: GLM compute: NAX projections %s, NAX DSA %s, QA8 eligible prefill linears %s\n",
+         model.prefill_tiles ? "on" : "off", model.dsa_tiles ? "on" : "off", model.qa8_prefill ? "on" : "off");
+  if (model.speculates())
+    printf("inferd: GLM %s, up to %d draft tokens per verification\n",
+           native_mtp ? "MTP" : "DFlash2", model.speculation_width() - 1);
+  const long long dflt = std::clamp<long long>(static_cast<long long>(context) * 64 / (1 << 20) + 16, 64, 4096);
+  max_line = size_t(env_knob("INFERD_MAX_LINE_MIB", dflt, 1, 1 << 16)) << 20;
+  max_inbox = size_t(env_knob("INFERD_INBOX_MIB", std::max<long long>(512, dflt), 1, 1 << 16)) << 20;
+  const size_t max_out = size_t(env_knob("INFERD_OUT_MIB", 64, 1, 1 << 16)) << 20;
+  return serve_engine(sch, path, Shape::vocab, term, max_out, env_knob_f("INFERD_OUT_STALL_S", 30, 0.1, 86400));
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 3) { fprintf(stderr, "usage: inferd <model_dir> <socket> [max_running] [step_tokens] [kv_gib] [snapshots] [max_ctx]\n"); return 1; }
@@ -269,6 +590,14 @@ int main(int argc, char** argv) {
   @autoreleasepool {
     Gpu g(std::string(getenv("INFERD_HOME") ? getenv("INFERD_HOME") : ".") + "/build/core.metallib");
     Checkpoint ck(argv[1]);
+    if (ck.config["model_type"].s == "glm5_next") {
+      try {
+        return serve_glm(g, ck, argv[2], term, max_running, step_tokens, kv_gib, snapshots, max_ctx);
+      } catch (const std::exception& error) {
+        fprintf(stderr, "inferd: GLM startup failed: %s\n", error.what());
+        return 1;
+      }
+    }
     Qwen35Config cfg(ck.config);
     bool kv8 = getenv("KV8") ? atoi(getenv("KV8")) != 0 : !cfg.gemma;  // must match Qwen35::kv8: int8 values + a float scale
     const bool kv4 = cfg.kv4_wanted(kv8);  // must match Qwen35::kv4 (KV4=1): signed nibbles + KV8's scales
@@ -510,226 +839,6 @@ int main(int argc, char** argv) {
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
 
-    // Shutdown: with a persistent SSD tier, write every cached context it lacks first, so a restart resumes them.
-    std::thread([&sch, term] {
-      int sig = 0;
-      sigwait(&term, &sig);
-      stopping = true;
-      std::lock_guard<std::mutex> l(sch_mu);
-      if (sch.spill && sch.spill->persist) {
-        auto t0 = std::chrono::steady_clock::now();
-        size_t n = sch.spill_all();
-        printf("inferd: flushed %zu contexts to the SSD tier in %.1f s (%zu on disk, %.1f GiB)\n", n,
-               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), sch.spill->entries.size(),
-               sch.spill->used / 1073741824.0);
-      }
-      fflush(stdout);
-      fflush(stderr);
-      _exit(0);
-    }).detach();
-
-    unlink(argv[2]);
-    int ls = socket(AF_UNIX, SOCK_STREAM, 0);
-    sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, argv[2], sizeof addr.sun_path - 1);
-    if (bind(ls, (sockaddr*)&addr, sizeof addr) || listen(ls, 4)) { perror("socket"); return 1; }
-    chmod(argv[2], 0600);  // the engine socket is for this user only (Codex review F13)
-    printf("inferd: listening on %s\n", argv[2]);
-
-    for (;;) {
-      int fd = accept(ls, nullptr, nullptr);
-      if (fd < 0) continue;
-      fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);  // writes never block the GPU loop (flush_out)
-      {
-        std::lock_guard<std::mutex> l(mu);
-        client_gone = false;
-        inbox.clear();
-        inbox_bytes = 0;
-      }
-      std::thread rd(reader, fd);
-      std::string out;
-      size_t out_off = 0;
-      uint64_t seen_sent = out_sent;
-      auto out_progress = std::chrono::steady_clock::now();
-      sch.emit = [&](const Event& e) {
-        char b[384];
-        if (!e.done && e.extra.empty()) {
-          snprintf(b, sizeof b, "{\"id\":%llu,\"t\":[%d]}\n", (unsigned long long)e.id, e.tokens[0]);
-        } else if (!e.done) {  // a token with logprobs (",\"lp\":[...]")
-          snprintf(b, sizeof b, "{\"id\":%llu,\"t\":[%d]", (unsigned long long)e.id, e.tokens[0]);
-          out += b;
-          out += e.extra;
-          snprintf(b, sizeof b, "}\n");
-        } else {
-          snprintf(b, sizeof b, "{\"id\":%llu,\"done\":%s,\"p\":%d,\"c\":%d,\"cached\":%d",
-                   (unsigned long long)e.id, Scheduler::jstr(e.reason).c_str(), e.prompt_tokens, e.completion_tokens, e.cached_tokens);
-          out += b;
-          out += e.extra;
-          snprintf(b, sizeof b, "}\n");
-        }
-        out += b;
-      };
-      for (;;) {
-        std::deque<Msg> msgs;
-        bool gone;
-        {
-          std::unique_lock<std::mutex> l(mu);
-          if (sch.idle() && out.empty()) cv.wait(l, [] { return !inbox.empty() || client_gone; });
-          else if (sch.idle()) cv.wait_for(l, std::chrono::milliseconds(20), [] { return !inbox.empty() || client_gone; });
-          msgs.swap(inbox);
-          inbox_bytes = 0;
-          gone = client_gone;
-        }
-        while (stopping) std::this_thread::sleep_for(std::chrono::seconds(1));  // the shutdown thread owns it now
-        std::lock_guard<std::mutex> sl(sch_mu);
-        for (auto& msg : msgs) try {  // a malformed field fails its request, never the engine (strict json.h throws)
-          if (!msg.reject.empty()) {  // refused by the reader (R02)
-            if (msg.reject_id) sch.emit(Event{msg.reject_id, {}, true, msg.reject, 0, 0, 0});
-            continue;
-          }
-          const json::Value& v = msg.v;
-          uint64_t id = (uint64_t)v["id"].i64();
-          if (v["op"].s == "cancel") { sch.cancel(id); continue; }
-          {  // agent contexts and sessions (Scheduler: "Agent contexts and sessions")
-            const std::string& op = v["op"].s;
-            std::string why, extra;
-            if (op == "ctx_drop") why = sch.ctx_drop(str_field(v, "ctx"));
-            else if (op == "ctx_offload") why = sch.ctx_offload(str_field(v, "ctx"));
-            else if (op == "session_drop") why = sch.session_drop(str_field(v, "session"), false);
-            else if (op == "session_offload") why = sch.session_drop(str_field(v, "session"), true);
-            else if (op == "stats") why = "ok";
-            if (!why.empty()) {
-              extra = ",\"stats\":" + sch.stats_json();
-              out += "{\"id\":" + std::to_string(id) + ",\"done\":" + Scheduler::jstr(why) + extra + "}\n";
-              continue;
-            }
-          }
-          if (v["op"].s == "vocab") {  // structured output: the vocabulary as bytes (src/grammar.h)
-            auto vb = std::make_shared<gram::Vocab>();
-            for (auto& h : v["hex"].a) {
-              std::string b;
-              for (size_t k = 0; k + 1 < h.s.size(); k += 2) b += (char)strtol(h.s.substr(k, 2).c_str(), nullptr, 16);
-              vb->bytes.push_back(std::move(b));
-            }
-            vb->text.assign(vb->bytes.size(), 1);
-            for (auto& t : v["special"].a) if (t.i() >= 0 && t.i() < (int)vb->text.size()) vb->text[t.i()] = 0;
-            gram::vocab() = vb;
-            printf("inferd: vocabulary for structured output: %zu tokens\n", vb->bytes.size());
-            continue;
-          }
-          if (v.has("op") && v["op"].s != "gen") throw std::runtime_error("unknown op");
-          // Typed fields (R03); ranges and token ids are checked by Scheduler::submit (Scheduler::invalid).
-          Request r;
-          r.id = id;
-          if (!v.has("tokens")) throw std::runtime_error("tokens missing");
-          for (auto& t : arr_field(v, "tokens")) r.prompt.push_back(t.i());
-          if (v.has("max_tokens")) r.max_tokens = v["max_tokens"].i();
-          if (v.has("temperature")) r.temperature = (float)num_field(v, "temperature", 0, 1e4);
-          if (v.has("top_p")) r.top_p = (float)num_field(v, "top_p", 0, 1);
-          if (v.has("top_k")) r.top_k = v["top_k"].i();
-          if (v.has("spec_truncate")) r.spec_truncate = v["spec_truncate"].i() != 0;  // opt-in approximation (R03)
-          if (v.has("seed")) { r.seed = (uint64_t)v["seed"].i64(); r.has_seed = true; }
-          if (v.has("max_context")) r.max_context = v["max_context"].i();
-          if (v.has("priority")) r.priority = std::clamp(v["priority"].i(), -10, 10);  // a bounded scale (Codex R06)
-          for (auto& t : arr_field(v, "stop")) r.stop_ids.push_back(t.i());
-          for (auto& t : arr_field(v, "snap_at")) r.snap_hints.push_back(t.i());
-          if (v.has("gen_snap")) r.gen_snap = v["gen_snap"].i() != 0;  // decode snapshots (Scheduler::snap_gen)
-          // OpenAI / vLLM extras (Request: processing on the host sampler, logprobs); ranges checked by invalid()
-          if (v.has("presence_penalty")) r.presence_penalty = (float)num_field(v, "presence_penalty", -2, 2);
-          if (v.has("frequency_penalty")) r.frequency_penalty = (float)num_field(v, "frequency_penalty", -2, 2);
-          if (v.has("repetition_penalty")) r.repetition_penalty = (float)num_field(v, "repetition_penalty", 1e-3, 100);
-          if (v.has("min_p")) r.min_p = (float)num_field(v, "min_p", 0, 1);
-          if (v.has("min_tokens")) r.min_tokens = v["min_tokens"].i();
-          if (v.has("logprobs")) r.logprobs = v["logprobs"].i();
-          for (auto& e : arr_field(v, "logit_bias")) {  // [[id, bias], ...]
-            if (e.type != json::Value::Arr || e.a.size() != 2 || e.a[1].type != json::Value::Num)
-              throw std::runtime_error("logit_bias must be [[id, bias], ...]");
-            r.logit_bias.push_back({e.a[0].i(), (float)e.a[1].n});
-          }
-          if (v.has("ctx")) {  // save a context: compute, snapshot, register (no output)
-            r.prefill_only = true;
-            r.ctx_name = str_field(v, "ctx");
-            r.ctx_pin = v.has("pin") && v["pin"].i() != 0;
-            r.ctx_ssd = v.has("ssd") && v["ssd"].i() != 0;
-          }
-          if (v.has("session")) r.session = str_field(v, "session");
-          if (v.has("no_cache")) r.no_cache = v["no_cache"].i() != 0;
-          for (auto& t : arr_field(v, "mrope")) r.mrope.push_back(t.i());
-          if (v.has("rope_delta")) r.rope_delta = v["rope_delta"].i();
-          if (v.has("embeds")) r.embeds = base64_u16(str_field(v, "embeds", SIZE_MAX));
-          if (v.has("json_schema")) {  // structured output (src/grammar.h); a schema needs the "vocab" op first
-            if (!gram::vocab()) {
-              sch.emit(Event{id, {}, true, "error: json_schema needs the vocab op first", (int)r.prompt.size(), 0, 0});
-              continue;
-            }
-            if (!msg.grammar) {
-              sch.emit(Event{id, {}, true, "error: json_schema: " + msg.grammar_err, (int)r.prompt.size(), 0, 0});
-              continue;
-            }
-            const auto& g = msg.grammar;
-            const int think_end = v.has("think_end") ? v["think_end"].i() : -1;
-            if (think_end < -1 || think_end >= m.cfg.vocab) throw std::runtime_error("think_end out of range");
-            r.grammar = std::make_shared<gram::Matcher>(g, think_end);
-            if (!g->loose.empty() && getenv("INFERD_DEBUG")) {
-              fprintf(stderr, "id%llu json_schema: not enforced:", (unsigned long long)id);
-              for (auto& l : g->loose) fprintf(stderr, " [%s]", l.c_str());
-              fprintf(stderr, "\n");
-            }
-          }
-          sch.submit(std::move(r));
-        } catch (std::exception& ex) {
-          uint64_t eid = 0;
-          try { eid = (uint64_t)msg.v["id"].i64(); } catch (...) {}
-          fprintf(stderr, "bad request id%llu: %s\n", (unsigned long long)eid, ex.what());
-          std::string why = "error: bad request: " + plain(ex.what(), 140);  // plain text, as for json_schema errors
-          if (eid && msg.v["op"].s != "cancel" && msg.v["op"].s != "vocab") sch.emit(Event{eid, {}, true, why, 0, 0, 0});
-        }
-        if (!gone && !flush_out(fd, out, out_off)) gone = true;  // events go out around each step, never blocking it (R02)
-        if (!gone) {
-          @autoreleasepool { sch.step(); }
-          if (!flush_out(fd, out, out_off)) gone = true;
-          const auto now = std::chrono::steady_clock::now();
-          if (out.empty() || out_sent != seen_sent) out_progress = now, seen_sent = out_sent;
-          if (!gone && !out.empty() &&
-              (out.size() - out_off > max_out || std::chrono::duration<double>(now - out_progress).count() > out_stall)) {
-            fprintf(stderr, "inferd: client is not reading its events (%.1f MiB queued): dropping it, its requests cancelled\n",
-                    (out.size() - out_off) / 1048576.0);
-            gone = true;
-          }
-        }
-        if (gone) {
-          shutdown(fd, SHUT_RDWR);  // the reader returns; nothing more is written to this client
-          while (!sch.running.empty()) sch.finish(sch.running.size() - 1, "cancelled");
-          sch.waiting.clear();
-          break;
-        }
-      }
-      rd.join();
-      close(fd);
-      printf("inferd: client disconnected (%d cached prefix blocks, %d snapshots; %.2f tokens per spec cycle; %llu preempted)\n",
-             (int)sch.cache.nodes.size(), sch.snapshot_count,
-             sch.stat_cycles ? (double)sch.stat_committed / sch.stat_cycles : 0.0, (unsigned long long)sch.stat_preempted);
-      if (sch.stat_spec_sampled_rows || sch.stat_spec_refused)
-        printf("inferd: speculative sampling: %llu rows committed, %llu of them sampled on the host (nucleus beyond %d "
-               "candidates); %llu sampled requests not speculated (not exact on the GPU)\n",
-               (unsigned long long)sch.stat_spec_sampled_rows, (unsigned long long)sch.stat_spec_host_rows, m.vtop_k,
-               (unsigned long long)sch.stat_spec_refused);
-      if (sch.stat_grammar_fix)
-        printf("inferd: structured output: %llu block tokens replaced by the grammar, %llu re-prefills\n",
-               (unsigned long long)sch.stat_grammar_fix, (unsigned long long)sch.stat_grammar_rollback);
-      if (sch.stat_copy_cycles)
-        printf("inferd: copy drafts: %llu cycles, %.2f tokens per copy cycle\n", (unsigned long long)sch.stat_copy_cycles,
-               (double)sch.stat_copy_committed / sch.stat_copy_cycles);
-      if (sch.stat_fill_cycles)
-        printf("inferd: fill rows: %llu spare verify rows in %llu cycles, %llu tokens committed from them\n",
-               (unsigned long long)sch.stat_fill_rows, (unsigned long long)sch.stat_fill_cycles,
-               (unsigned long long)sch.stat_fill_committed);
-      if (sch.spill)
-        printf("inferd: SSD tier: %llu spilled (%.1f GiB, %.1f s), %llu restored (%.1f GiB, %.1f s), %zu on disk\n",
-               (unsigned long long)sch.spill->n_spilled, sch.spill->bytes_w / 1073741824.0, sch.spill->spill_s,
-               (unsigned long long)sch.spill->n_restored, sch.spill->bytes_r / 1073741824.0, sch.spill->restore_s,
-               sch.spill->entries.size());
-    }
+    return serve_engine(sch, argv[2], cfg.vocab, term, max_out, out_stall);
   }
 }

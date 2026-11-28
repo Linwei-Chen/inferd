@@ -140,8 +140,11 @@ struct PrefixCache {
   }
 };
 
-struct Scheduler {
-  Qwen35& m;
+// 请求队列、分页引用、会话、抢占和统计沿用同一实现。模型与两种草稿器提供各自的步进和状态。
+template <class Model, class DiskTier, class ExternalDraft, class NativeMtp>
+struct SchedulerFor {
+  static constexpr bool glm_step = requires { typename Model::GlmStep; };
+  Model& m;
   Gpu& g;
   int max_running, step_tokens, snap_margin;
   uint64_t clock = 0;
@@ -216,7 +219,7 @@ struct Scheduler {
     std::vector<std::pair<int, int>> out_n;    // processed requests: (token, count) of the output (penalties)
     std::vector<uint8_t> seen;                 // repetition_penalty: tokens in prompt + output ([vocab], lazily)
     std::vector<int> seen_ids;                 //   ... and their ids
-    std::vector<Drafter::CtxRow> pend;         // last step's committed rows, to enter into the drafter context
+    std::vector<typename ExternalDraft::CtxRow> pend;         // last step's committed rows, to enter into the drafter context
     std::mt19937_64 rng;
     std::vector<int> ext_idx;  // per prompt position: image feature row, or -1 (empty for text-only prompts)
     bool mtp_fold = false;     // MTP: the last step left this sequence's d1 / pass-0 state on the GPU (Mtp::fold)
@@ -242,8 +245,8 @@ struct Scheduler {
   std::vector<Seq> running;
   std::function<void(const Event&)> emit;
 
-  Drafter* d = nullptr;
-  Mtp* mtp = nullptr;  // Flash-Next's own MTP head as the drafter (src/mtp.h); exclusive with d
+  ExternalDraft* d = nullptr;
+  NativeMtp* mtp = nullptr;  // Flash-Next's own MTP head as the drafter (src/mtp.h); exclusive with d
   std::vector<int> last_prompt;  // per planned sequence: its last row completes a greedy prompt (MTP fold)
   bool debug = getenv("INFERD_DEBUG") != nullptr;
   std::vector<std::pair<int, int>> spec_blocks = parse_blocks(getenv("SPEC_BLOCKS") ? getenv("SPEC_BLOCKS") : "");
@@ -261,6 +264,7 @@ struct Scheduler {
     return r;
   }
   uint64_t stat_cycles = 0, stat_committed = 0, stat_preempted = 0;
+  uint64_t stat_glm_rollback = 0;
   // Speculative sampling (R03): rows committed by sampled sequences, rows of those the host sampled (nucleus beyond the
   // GPU's K candidates), sampled requests not speculated because the GPU sampler cannot draw them exactly.
   uint64_t stat_spec_sampled_rows = 0, stat_spec_host_rows = 0, stat_spec_refused = 0;
@@ -302,7 +306,7 @@ struct Scheduler {
   // since 3 Nov: level on conc 16k x 8/16/32 for both models and on mixed arrivals with small KV pools; 0 off.
   int admit_lookahead = getenv("ADMIT_LOOKAHEAD") ? atoi(getenv("ADMIT_LOOKAHEAD")) : 8;
   int admit_age = getenv("ADMIT_AGE") ? atoi(getenv("ADMIT_AGE")) : 4;
-  SpillTier* spill = nullptr;  // SSD tier (SPILL_DIR), or none
+  DiskTier* spill = nullptr;  // SSD tier (SPILL_DIR), or none
   // Most decoders that still get the full (8-token) block. 16k follow-ups, block 8 vs 5: N=4 339 vs 314 tok/s,
   // N=8 405 vs 445, N=16 450 vs 515 (real agent text accepts less than the spec_test prompts suggest).
   int spec_wide = getenv("SPEC_WIDE") ? atoi(getenv("SPEC_WIDE")) : 4;
@@ -435,7 +439,10 @@ struct Scheduler {
   // within 2% at 4, 6, 8, 10 and 16. 64% of the spare rows commit a token.
   // Off with neural accelerators until measured there: W4A8 runs 32-row tiles, so SPEC_FILL=5 gives 20 agents x 4 rows
   // (80 of 96) 16 fifth rows.
-  int spec_fill = (int)env_knob("SPEC_FILL", !m.g.nax && m.sg_tiles ? 8 : 0, 0, kMaxBlock);
+  int spec_fill = (int)env_knob("SPEC_FILL", [&] {
+    if constexpr (glm_step) return 0;
+    else return !m.g.nax && m.sg_tiles ? 8 : 0;
+  }(), 0, kMaxBlock);
   bool spec_fill_prio = env_knob("SPEC_FILL_PRIO", 1, 0, 1);
   uint64_t stat_fill_cycles = 0, stat_fill_rows = 0, stat_fill_committed = 0;
 
@@ -453,12 +460,12 @@ struct Scheduler {
     for (int x = id; x >= 0; x = cache.nodes.at(x).parent) chain.push_back(x);
     std::reverse(chain.begin(), chain.end());
     std::vector<int> tokens, blocks;
-    uint64_t h = SpillTier::kSeed;
+    uint64_t h = DiskTier::kSeed;
     for (int x : chain) {
       auto& n = cache.nodes.at(x);
       tokens.insert(tokens.end(), n.tokens.begin(), n.tokens.end());
       blocks.push_back(n.block);
-      h = SpillTier::extend(h, n.tokens.data());
+      h = DiskTier::extend(h, n.tokens.data());
     }
     size_t before = spill->n_spilled;
     const bool ok = spill->spill(h, tokens, blocks, std::max(-1, cache.nodes.at(id).snapshot), prio);
@@ -490,14 +497,14 @@ struct Scheduler {
   void restore_spilled(Seq& s, const std::vector<int>& path, int ram_depth) {
     int P = (int)s.tokens.size(), maxd = (s.req.prefill_only ? P : P - 1) / KV_BLOCK;
     uint64_t h = 0;
-    const SpillTier::Entry* e = spill->lookup(s.tokens, ram_depth, maxd, &h);
+    const typename DiskTier::Entry* e = spill->lookup(s.tokens, ram_depth, maxd, &h);
     static const bool sdebug = getenv("SPILL_DEBUG") != nullptr;
     if (!e && sdebug && P - ram_depth * KV_BLOCK > 2048) {
       // A big miss: how deep do the trie's KV and the tier's entries go along this prompt (any depth)?
       int deepest = 0;
-      uint64_t hh = SpillTier::kSeed;
+      uint64_t hh = DiskTier::kSeed;
       for (int dpt = 1; dpt <= maxd; dpt++) {
-        hh = SpillTier::extend(hh, s.tokens.data() + (size_t)(dpt - 1) * KV_BLOCK);
+        hh = DiskTier::extend(hh, s.tokens.data() + (size_t)(dpt - 1) * KV_BLOCK);
         if (spill->entries.count(hh)) deepest = dpt;
       }
       fprintf(stderr, "spill-miss id%llu: %d tokens, trie KV %zu blocks, trie snapshot %d, tier deepest %d, %zu entries, %d snapshots\n",
@@ -553,37 +560,39 @@ struct Scheduler {
             (unsigned long long)s.req.id, spill->restore_s);
   }
 
-  Scheduler(Qwen35& m, Gpu& g, int max_running, int step_tokens, int snap_margin = 16, Drafter* d = nullptr,
-            Mtp* mtp = nullptr)
+  SchedulerFor(Model& m, Gpu& g, int max_running, int step_tokens, int snap_margin = 16,
+               ExternalDraft* d = nullptr, NativeMtp* mtp = nullptr)
       : m(m), g(g), max_running(max_running), step_tokens(step_tokens), snap_margin(snap_margin), d(d), mtp(mtp) {
-    if (d) {
-      m.enable_spec(d->target_layers, d->block);
-      m.verify = true;
-    } else if (mtp) {
-      m.enable_spec({}, mtp->block);
-      m.verify = true;
-    }
-    stateless = m.conv_state.empty() && !m.ple_state.buf && !d && !mtp && (!getenv("PREFIX_ANY") || atoi(getenv("PREFIX_ANY")));
-    if (d && m.cfg.experts) {
-      // Qwen3.6-35B-A3B + DFlash2 (2026-11-04): every verify row brings its own routed experts' weights (8 rows of
-      // real text: ~33 unique of 64 picks per layer), so a row costs far more than on the dense 27B and the best block
-      // is shorter (laptop, one stream at 4k: block 4 230-250 tok/s, 8 240-276, 16 well below; 16 agents: block 4 only
-      // matches plain). Token trees (16 rows) lost to chains (120 vs 145 tok/s): off unless TREE is set. The tuner
-      // chooses among 2, 3, 4, 5 and 8.
-      if (!getenv("TREE")) tree_n = 0;
-      const int mc[BlockTuner::kC] = {2, 3, 4, 5, 8};
-      std::copy(mc, mc + BlockTuner::kC, tuner.cand);
-    }
-    if (d && sg_policy()) {
-      // No neural accelerators, SG_TILES (27B + DFlash2, M3 Max, 2026-11-15): the linears run 8-row tiles and a step of
-      // 16 rows costs about twice one of 8, so a lone stream does best on 8 rows (spec_test tok/s: block 8 55.1, 8-node
-      // tree 58.9; block 16 49.0, 16-node tree 47.4) and fleets on short blocks: 8-node trees unless TREE is set, and
-      // the tuner chooses among 2, 3, 4, 5 and 8. Server tok/s, the old rule -> this one with SPEC_FILL: 1 stream 45.4
-      // -> 55.6 (a block-8 chain: 55.2), 2: 60.2 -> 63.7, 3: 73.5 -> 79.0, 5: 77.6 -> 89.4, 7: 86.0 -> 96.8, 8: 95.7 ->
-      // 100.2, 16: 102.5 -> 110.0; no count is slower. Without the fill rows 3 streams lose 4% (12 rows in a 16-row tile).
-      if (!getenv("TREE")) tree_n = tree_params.budget = 8;
-      const int mc[BlockTuner::kC] = {2, 3, 4, 5, 8};
-      std::copy(mc, mc + BlockTuner::kC, tuner.cand);
+    if constexpr (!glm_step) {
+      if (d) {
+        m.enable_spec(d->target_layers, d->block);
+        m.verify = true;
+      } else if (mtp) {
+        m.enable_spec({}, mtp->block);
+        m.verify = true;
+      }
+      stateless = m.conv_state.empty() && !m.ple_state.buf && !d && !mtp && (!getenv("PREFIX_ANY") || atoi(getenv("PREFIX_ANY")));
+      if (d && m.cfg.experts) {
+        // Qwen3.6-35B-A3B + DFlash2 (2026-11-04): every verify row brings its own routed experts' weights (8 rows of
+        // real text: ~33 unique of 64 picks per layer), so a row costs far more than on the dense 27B and the best block
+        // is shorter (laptop, one stream at 4k: block 4 230-250 tok/s, 8 240-276, 16 well below; 16 agents: block 4 only
+        // matches plain). Token trees (16 rows) lost to chains (120 vs 145 tok/s): off unless TREE is set. The tuner
+        // chooses among 2, 3, 4, 5 and 8.
+        if (!getenv("TREE")) tree_n = 0;
+        const int mc[BlockTuner::kC] = {2, 3, 4, 5, 8};
+        std::copy(mc, mc + BlockTuner::kC, tuner.cand);
+      }
+      if (d && sg_policy()) {
+        // No neural accelerators, SG_TILES (27B + DFlash2, M3 Max, 2026-11-15): the linears run 8-row tiles and a step of
+        // 16 rows costs about twice one of 8, so a lone stream does best on 8 rows (spec_test tok/s: block 8 55.1, 8-node
+        // tree 58.9; block 16 49.0, 16-node tree 47.4) and fleets on short blocks: 8-node trees unless TREE is set, and
+        // the tuner chooses among 2, 3, 4, 5 and 8. Server tok/s, the old rule -> this one with SPEC_FILL: 1 stream 45.4
+        // -> 55.6 (a block-8 chain: 55.2), 2: 60.2 -> 63.7, 3: 73.5 -> 79.0, 5: 77.6 -> 89.4, 7: 86.0 -> 96.8, 8: 95.7 ->
+        // 100.2, 16: 102.5 -> 110.0; no count is slower. Without the fill rows 3 streams lose 4% (12 rows in a 16-row tile).
+        if (!getenv("TREE")) tree_n = tree_params.budget = 8;
+        const int mc[BlockTuner::kC] = {2, 3, 4, 5, 8};
+        std::copy(mc, mc + BlockTuner::kC, tuner.cand);
+      }
     }
     block_ref.assign(m.n_blocks, 0);
     is_free.assign(m.n_blocks, 0);
@@ -608,6 +617,8 @@ struct Scheduler {
       if (t < V || (int64_t)t >= (int64_t)V + kImageKeys) return "bad request: token id " + std::to_string(t) + " out of range";
       images++;
     }
+    if constexpr (glm_step)
+      if (!r.mrope.empty() || r.rope_delta) return "bad request: GLM does not accept M-RoPE positions";
     if (images && r.prefill_only) return "error: contexts with images are not supported";
     if (r.embeds.size() != images * (size_t)H)
       return "bad request: embeds hold " + std::to_string(r.embeds.size() / H) + (r.embeds.size() % H ? "+" : "") +
@@ -660,20 +671,25 @@ struct Scheduler {
       }
       s.req.max_tokens = std::min(s.req.max_tokens, room);
     }
-    // Sampled requests are speculated too (speculative sampling on the GPU, spec_accept_s) unless SPEC_SAMPLE=0, but only
-    // where that sampler draws the requested distribution exactly (src/sampling.h spec_exact: top_k 1..K, or top_k
-    // off with top_p < 1, rows outside the K candidates sampled here; Codex review 2026-11-04, R03). Other sampled
-    // requests decode one token per step on the host sampler, unless they opted into truncation (spec_truncate).
-    static const bool spec_sample = !getenv("SPEC_SAMPLE") || atoi(getenv("SPEC_SAMPLE"));
-    if ((d || mtp) && s.req.temperature > 0 &&
-        !sampling::spec_exact(s.req.temperature, s.req.top_k, s.req.top_p, m.vtop_k) && !s.req.spec_truncate)
-      stat_spec_refused++;
-    s.spec_ok = (d || mtp) &&
-                (s.req.temperature <= 0 ||
-                 (spec_sample && (sampling::spec_exact(s.req.temperature, s.req.top_k, s.req.top_p, m.vtop_k) ||
-                                  s.req.spec_truncate))) &&
-                !(s.req.grammar && s.req.grammar->active && s.req.temperature > 0) &&  // see Request::grammar
-                !s.req.processed();  // per-token logits processing: host sampler, one token per step
+    if constexpr (!glm_step) {
+      // Sampled requests are speculated too (speculative sampling on the GPU, spec_accept_s) unless SPEC_SAMPLE=0, but only
+      // where that sampler draws the requested distribution exactly (src/sampling.h spec_exact: top_k 1..K, or top_k
+      // off with top_p < 1, rows outside the K candidates sampled here; Codex review 2026-11-04, R03). Other sampled
+      // requests decode one token per step on the host sampler, unless they opted into truncation (spec_truncate).
+      static const bool spec_sample = !getenv("SPEC_SAMPLE") || atoi(getenv("SPEC_SAMPLE"));
+      if ((d || mtp) && s.req.temperature > 0 &&
+          !sampling::spec_exact(s.req.temperature, s.req.top_k, s.req.top_p, m.vtop_k) && !s.req.spec_truncate)
+        stat_spec_refused++;
+      s.spec_ok = (d || mtp) &&
+                  (s.req.temperature <= 0 ||
+                   (spec_sample && (sampling::spec_exact(s.req.temperature, s.req.top_k, s.req.top_p, m.vtop_k) ||
+                                    s.req.spec_truncate))) &&
+                  !(s.req.grammar && s.req.grammar->active && s.req.temperature > 0) &&  // see Request::grammar
+                  !s.req.processed();  // per-token logits processing: host sampler, one token per step
+    } else {
+      s.spec_ok = m.speculates() && !s.req.prefill_only && !s.req.grammar && !s.req.processed() &&
+                  (s.req.temperature <= 0 || spec_sample_glm());
+    }
     if (s.req.repetition_penalty != 1) {
       s.seen.assign(m.cfg.vocab, 0);
       for (int t : s.req.prompt) note_seen(s, t);
@@ -934,9 +950,11 @@ struct Scheduler {
       if (clamp && (long)s.req.prompt.size() < limit && (long)s.req.prompt.size() + std::max(0, s.req.max_tokens) > limit)
         s.req.max_tokens = (int)(limit - (long)s.req.prompt.size());
       const long total = (long)s.req.prompt.size() + std::max(0, s.req.max_tokens);
-      const char* why = total > limit ? "error: context too long"
-                        : m.cfg.qwen4 && !m.qsa_on && !qwen4_long && total > qwen4_exact ? "error: context too long (Flash-Next with QSA=0: 2,048 tokens without the sparse indexer; FN_ALLOW_LONG=1 runs it inexactly)"
-                        : nullptr;
+      const char* why = total > limit ? "error: context too long" : nullptr;
+      if constexpr (!glm_step) {
+        if (!why && m.cfg.qwen4 && !m.qsa_on && !qwen4_long && total > qwen4_exact)
+          why = "error: context too long (Flash-Next with QSA=0: 2,048 tokens without the sparse indexer; FN_ALLOW_LONG=1 runs it inexactly)";
+      }
       if (why) {
         emit(Event{s.req.id, {}, true, why, P, 0, 0});
         waiting.erase(waiting.begin() + qi);
@@ -1139,15 +1157,15 @@ struct Scheduler {
     return parent;
   }
   static uint64_t tokens_hash(const std::vector<int>& t, int depth) {
-    uint64_t h = SpillTier::kSeed;
-    for (int i = 0; i < depth; i++) h = SpillTier::extend(h, t.data() + (size_t)i * KV_BLOCK);
+    uint64_t h = DiskTier::kSeed;
+    for (int i = 0; i < depth; i++) h = DiskTier::extend(h, t.data() + (size_t)i * KV_BLOCK);
     return h;
   }
   uint64_t node_hash(int id) const {
     std::vector<int> chain;
     for (int x = id; x >= 0; x = cache.nodes.at(x).parent) chain.push_back(x);
-    uint64_t h = SpillTier::kSeed;
-    for (auto it = chain.rbegin(); it != chain.rend(); ++it) h = SpillTier::extend(h, cache.nodes.at(*it).tokens.data());
+    uint64_t h = DiskTier::kSeed;
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) h = DiskTier::extend(h, cache.nodes.at(*it).tokens.data());
     return h;
   }
   void mark_session(const Seq& s, int id, int depth) {
@@ -1199,7 +1217,7 @@ struct Scheduler {
     char b[256];
     snprintf(b, sizeof b, ",\"tokens\":%zu,\"cached\":%d,\"pinned\":%s,\"gpu\":%s,\"ssd\":%s,\"kv_mib\":%.1f}", c.tokens.size(),
              c.cached, c.pinned ? "true" : "false", gpu ? "true" : "false", ssd ? "true" : "false",
-             depth * (double)m.cfg.kv_block_bytes(m.kv8, m.kv4) / 1048576.0);
+             depth * (double)kv_block_bytes() / 1048576.0);
     return "{\"name\":" + jstr(name) + b;
   }
   // A context save finished (or was already cached): register it under its name, pin it, write it to the SSD tier.
@@ -1320,6 +1338,19 @@ struct Scheduler {
     sessions.erase(it);
     return "ok";
   }
+  size_t kv_block_bytes() const {
+    if constexpr (glm_step) return m.kv_block_bytes();
+    else return m.cfg.kv_block_bytes(m.kv8, m.kv4);
+  }
+  static bool spec_sample_glm() {
+    static const bool enabled = !getenv("SPEC_SAMPLE") || atoi(getenv("SPEC_SAMPLE"));
+    return enabled;
+  }
+  int spec_candidates() const {
+    if constexpr (glm_step) return 0;
+    else return m.vtop_k;
+  }
+
   // Memory and cache occupancy for GET /v1/contexts and the benchmarks.
   std::string stats_json() const {
     long trie = 0, trie_only = 0, pinned = 0, sess_snaps = 0;
@@ -1331,7 +1362,7 @@ struct Scheduler {
     }
     std::unordered_set<int> act;
     for (auto& r : running) act.insert(r.blocks.begin(), r.blocks.end());
-    const double bm = m.cfg.kv_block_bytes(m.kv8, m.kv4) / 1048576.0;
+    const double bm = kv_block_bytes() / 1048576.0;
     char b[768];
     snprintf(b, sizeof b, "{\"kv_blocks\":%d,\"kv_free\":%zu,\"kv_running\":%zu,\"kv_cached\":%ld,\"kv_cached_only\":%ld,"
              "\"kv_pinned\":%ld,\"block_tokens\":%d,\"block_mib\":%.3f,\"slots\":%d,\"free_slots\":%zu,\"snapshots\":%d,"
@@ -1340,9 +1371,18 @@ struct Scheduler {
              snapshot_count, sess_snaps, sessions.size(), running.size(), waiting.size(), (unsigned long long)stat_preempted);
     std::string o = b;
     snprintf(b, sizeof b, ",\"spec_sampling\":{\"candidates\":%d,\"rows\":%llu,\"host_rows\":%llu,\"not_speculated\":%llu}",
-             m.vtop_k, (unsigned long long)stat_spec_sampled_rows, (unsigned long long)stat_spec_host_rows,
+             spec_candidates(), (unsigned long long)stat_spec_sampled_rows, (unsigned long long)stat_spec_host_rows,
              (unsigned long long)stat_spec_refused);
     o += b;
+    if constexpr (glm_step) {
+      snprintf(b, sizeof b, ",\"speculation\":{\"cycles\":%llu,\"accepted_drafts\":%llu,\"rolled_back_cycles\":%llu}",
+               (unsigned long long)stat_cycles, (unsigned long long)(stat_committed - stat_cycles),
+               (unsigned long long)stat_glm_rollback);
+      o += b;
+      snprintf(b, sizeof b, ",\"glm\":{\"latent_bits\":%d,\"qa8_calls\":%llu,\"nax_dsa\":%s}",
+               m.kv8 ? 8 : 16, (unsigned long long)m.qa8_calls, m.dsa_tiles ? "true" : "false");
+      o += b;
+    }
     if (spill) {
       snprintf(b, sizeof b, ",\"ssd\":{\"entries\":%zu,\"gib\":%.2f,\"quota_gib\":%.1f,\"spilled\":%llu,\"restored\":%llu,"
                "\"spill_s\":%.2f,\"restore_s\":%.2f}", spill->entries.size(), spill->used / 1073741824.0,
@@ -1474,7 +1514,7 @@ struct Scheduler {
       }
       Event ev{s.req.id, {t[k]}};
       if (s.req.logprobs >= 0 && rows)
-        ev.extra = logprob_json(m.logits.ptr<uint16_t>() + (size_t)rows[k] * m.cfg.vocab, t[k], s.req.logprobs);
+        ev.extra = logprob_json(m.logits.template ptr<uint16_t>() + (size_t)rows[k] * m.cfg.vocab, t[k], s.req.logprobs);
       emit(ev);
       if (s.req.processed()) {
         if (!s.seen.empty()) note_seen(s, t[k]);
@@ -1485,6 +1525,233 @@ struct Scheduler {
       if (s.generated >= s.req.max_tokens) { why = "length"; return true; }
     }
     return false;
+  }
+
+  void settle_snapshots(bool failed) {
+    if (failed) {  // snapshots published this step hold no valid state: drop them (Codex review R01)
+      for (int id : pending_snaps)
+        if (cache.nodes.count(id) && cache.nodes[id].snapshot >= 0) {
+          free_slots.push_back(cache.nodes[id].snapshot);
+          cache.nodes[id].snapshot = -1;
+          snapshot_count--;
+        }
+    }
+    if (failed && stateless) {  // every node is a resume point: drop those this step was writing (and their subtrees)
+      std::vector<int> bad(pending_nodes.begin(), pending_nodes.end());
+      std::sort(bad.begin(), bad.end(), std::greater<int>());  // children have larger ids than their parents
+      for (int id : bad) drop_subtree(id);
+    }
+    pending_nodes.clear();
+    pending_snaps.clear();
+  }
+
+  bool reserve_pages(size_t i, int need) {
+    Seq& s = running[i];
+    while ((int)s.blocks.size() < need) {
+      int b = alloc_block(next_block_hint(s.blocks));
+      if (b < 0 && running.size() > i + 1) {
+        preempt(victim(i));
+        continue;
+      }
+      if (b < 0) return false;
+      s.blocks.push_back(b);
+    }
+    return true;
+  }
+
+  void flag_decode_snapshot(Seq& s) {
+    if (s.req.gen_snap && snap_gen > 0 && s.decoding() && s.computed % KV_BLOCK == 0 &&
+        (s.computed % snap_gen == 0 || s.computed - s.last_snap >= snap_gen / 2))
+      s.snap_due = true;
+  }
+
+  bool step_glm(const std::vector<std::pair<int, int>>& restores, const std::vector<int>& zeros,
+                const std::vector<std::pair<int, int>>& boundary_snaps) {
+    using Work = typename Model::Work;
+    const int width = m.speculation_width();
+    const auto decode_rows = [&](const Seq& s) {
+      const int allowed = std::max(1, std::min(s.req.max_tokens - s.generated, m.max_context - s.computed));
+      const int boundary = gen_need(s);
+      return !s.spec_ok ? 1 : std::min({width, allowed, boundary > 0 ? boundary : width});
+    };
+    int decode_budget = 0;
+    for (const auto& s : running) if (s.decoding()) decode_budget += decode_rows(s);
+    int budget = decode_budget ? std::max(prefill_min, step_tokens - decode_budget) : std::max(step_tokens, prefill_step);
+    budget = std::clamp(budget, 0, m.max_tokens - decode_budget);
+    std::vector<size_t> who;
+    std::vector<Work> batch;
+    std::vector<std::array<int, kMaxBlock>> proposals;
+    proposals.reserve(running.size());
+    for (size_t i = 0; i < running.size(); ++i) {
+      auto& s = running[i];
+      int n = 1;
+      if (s.decoding()) {
+        n = decode_rows(s);
+      } else {
+        if (budget <= 0) continue;
+        n = std::min(budget, int(s.tokens.size()) - s.computed);
+        if (s.next_snap() > s.computed) n = std::min(n, s.next_snap() - s.computed);
+      }
+      const int need = (s.computed + n + KV_BLOCK - 1) / KV_BLOCK;
+      if (!reserve_pages(i, need)) {
+        if (running.size() == 1) { finish(i, "error: KV pool exhausted"); break; }
+        continue;
+      }
+      const bool verify = s.decoding() && n > 1;
+      auto& storage = proposals.emplace_back();
+      std::span<const int> tokens;
+      if (verify) {
+        storage[0] = s.tokens[s.computed];
+        tokens = std::span(storage).first(n);
+      } else {
+        tokens = std::span(s.tokens).subspan(s.computed, n);
+      }
+      if (!s.decoding()) budget -= n;
+      auto& work = batch.emplace_back(Work{s.slot, s.computed, std::span(s.blocks).first(need), tokens, verify});
+      if (!verify && size_t(s.computed) < s.ext_idx.size()) {
+        work.image_rows = std::span(s.ext_idx).subspan(s.computed, std::min<size_t>(n, s.ext_idx.size() - s.computed));
+        work.image_embeddings = s.req.embeds;
+      }
+      who.push_back(i);
+    }
+
+    auto wait = [](id<MTLCommandBuffer> cb) {
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.status != MTLCommandBufferStatusCompleted)
+        throw std::runtime_error(cb.error ? cb.error.localizedDescription.UTF8String : "GLM Metal step incomplete");
+    };
+    struct Result {
+      int committed = 0, lm_row = 0;
+      std::vector<int> output, output_rows;
+    };
+    std::vector<Result> results(batch.size());
+    const bool has_verify = std::any_of(batch.begin(), batch.end(), [](const Work& w) { return w.verify; });
+
+    try {
+      auto cb = [g.queue commandBuffer];
+      cb.label = has_verify ? @"GLM draft preparation" : @"GLM target forward";
+      if (has_verify || !restores.empty() || !zeros.empty() || !boundary_snaps.empty()) {
+        auto blit = [cb blitCommandEncoder];
+        for (auto [src, dst] : boundary_snaps) m.encode_copy_slot(blit, src, dst);
+        for (auto [src, dst] : restores) m.encode_copy_slot(blit, src, dst);
+        for (int slot : zeros) m.encode_zero_slot(blit, slot);
+        for (size_t j = 0; j < batch.size(); ++j)
+          if (batch[j].verify) m.save_verify_state(blit, batch[j].slot, j);
+        [blit endEncoding];
+      }
+      if (has_verify) {
+        Enc enc(g, cb);
+        m.propose(enc, batch);
+        enc.end();
+        wait(cb);
+        m.read_proposals(batch, proposals);
+        cb = [g.queue commandBuffer];
+        cb.label = @"GLM target verification";
+      }
+      if (!batch.empty()) m.encode_forward(cb, batch);
+      wait(cb);
+
+      int out = 0;
+      std::vector<int> committed;
+      std::vector<Work> replay;
+      std::vector<std::pair<int, int>> rollback;
+      for (size_t j = 0; j < batch.size(); ++j) {
+        auto& s = running[who[j]];
+        const auto& w = batch[j];
+        auto& result = results[j];
+        result.lm_row = out;
+        result.committed = int(w.tokens.size());
+        if (w.verify) {
+          // Compare each proposed token to a draw from the target's distribution. The first mismatch becomes the
+          // next staged token; rejected rows can never reach sampling state, a cache snapshot or the output stream.
+          result.committed = 0;
+          for (size_t k = 0; k < w.tokens.size(); ++k) {
+            const int row = out + int(k);
+            const int t = sample(m.logits.template ptr<uint16_t>() + size_t(row) * m.cfg.vocab, s);
+            result.output.push_back(t);
+            result.output_rows.push_back(row);
+            ++result.committed;
+            const bool stop = std::find(s.req.stop_ids.begin(), s.req.stop_ids.end(), t) != s.req.stop_ids.end();
+            if (stop || k + 1 == w.tokens.size() || t != w.tokens[k + 1]) break;
+          }
+          if (result.committed < int(w.tokens.size())) {
+            ++stat_glm_rollback;
+            const int used = (w.position + result.committed + KV_BLOCK - 1) / KV_BLOCK;
+            replay.push_back({w.slot, w.position, w.pages.first(used), w.tokens.first(result.committed)});
+            rollback.emplace_back(w.slot, j);
+          }
+          ++stat_cycles;
+          stat_committed += result.committed;
+        }
+        out += w.verify ? int(w.tokens.size()) : 1;
+        committed.push_back(result.committed);
+      }
+
+      m.commit_mtp(batch, committed);
+      cb = [g.queue commandBuffer];
+      cb.label = @"GLM rollback and snapshot";
+      bool trailing_work = false;
+      if (m.speculates() && !batch.empty()) {
+        Enc enc(g, cb);
+        m.encode_committed_draft_state(enc, batch, committed);
+        enc.end();
+        trailing_work = true;
+      }
+      if (!replay.empty()) {
+        auto blit = [cb blitCommandEncoder];
+        for (auto [slot, row] : rollback) m.restore_verify_state(blit, slot, row);
+        [blit endEncoding];
+        m.encode_forward(cb, replay, false);  // only repair state; the verified output rows are still needed
+        trailing_work = true;
+      }
+      std::vector<std::pair<int, int>> snaps;
+      for (size_t j = 0; j < who.size(); ++j) {
+        auto& s = running[who[j]];
+        s.computed += results[j].committed;
+        take_snapshots(s, snaps);
+        s.computed -= results[j].committed;
+      }
+      if (!snaps.empty()) {
+        auto blit = [cb blitCommandEncoder];
+        for (auto [src, dst] : snaps) m.encode_copy_slot(blit, src, dst);
+        [blit endEncoding];
+        trailing_work = true;
+      }
+      if (trailing_work) wait(cb);
+    } catch (const std::exception& error) {
+      settle_snapshots(true);
+      fprintf(stderr, "GLM step failed: %s\n", error.what());
+      while (!running.empty()) finish(running.size() - 1, "error: GLM forward failed");
+      return true;
+    }
+    settle_snapshots(false);
+
+    std::vector<std::pair<size_t, std::string>> done;
+    for (size_t j = 0; j < who.size(); ++j) {
+      auto& s = running[who[j]];
+      const auto& result = results[j];
+      s.computed += result.committed;
+      std::string reason;
+      if (batch[j].verify) {
+        if (deliver(s, result.output.data(), result.committed, reason, result.output_rows.data()))
+          done.emplace_back(who[j], std::move(reason));
+        else flag_decode_snapshot(s);
+        continue;
+      }
+      if (s.prefilling()) continue;
+      s.resumed = false;
+      if (s.req.prefill_only || s.req.max_tokens == 0) {
+        done.emplace_back(who[j], s.req.prefill_only ? "stop" : "length");
+        continue;
+      }
+      const int row = result.lm_row;
+      const int token = sample(m.logits.template ptr<uint16_t>() + size_t(row) * m.cfg.vocab, s);
+      if (deliver(s, &token, 1, reason, &row)) done.emplace_back(who[j], std::move(reason));
+      else flag_decode_snapshot(s);
+    }
+    for (auto it = done.rbegin(); it != done.rend(); ++it) finish(it->first, it->second);
+    return !batch.empty() || !boundary_snaps.empty();
   }
 
   // One engine step. Returns false when there was nothing to do.
@@ -1510,9 +1777,15 @@ struct Scheduler {
         std::any_of(running.begin(), running.end(), [&](const Seq& r) { return r.req.priority != running[0].req.priority; }))
       std::stable_sort(running.begin(), running.end(), [](const Seq& a, const Seq& b) { return a.req.priority > b.req.priority; });
 
+    if constexpr (glm_step) return step_glm(restores, zeros, gsnaps);
+    else return step_qwen(restores, zeros, gsnaps, snaps);
+  }
+
+  bool step_qwen(const std::vector<std::pair<int, int>>& restores, const std::vector<int>& zeros,
+                 const std::vector<std::pair<int, int>>& gsnaps, std::vector<std::pair<int, int>>& snaps) {
     // Plan: decoding sequences first (a draft block of d->block rows for greedy ones, else 1 row), then
     // prefill chunks under the remaining token budget.
-    std::vector<Qwen35::SeqWork> work;
+    std::vector<typename Model::SeqWork> work;
     std::vector<int> who, counts;
     int budget = step_tokens;
     // PREFILL_STEP (server): while nothing decodes, prefill chunks may fill a larger step (the model's activations are
@@ -1597,7 +1870,7 @@ struct Scheduler {
         const int n = r.copy.propose(r.tokens, r.computed, std::min(copy_k, kMaxBlock - 1), r.cdraft, match);
         bool use = copy_on == 1 ? n >= L - 1 : n > L - 1;
         if (use && copy_check)
-          use = r.mtp_fold ? r.cdraft[0] == mtp->d1s.ptr<int>()[r.slot] : match >= copy_trust;
+          use = r.mtp_fold ? r.cdraft[0] == mtp->d1s.template ptr<int>()[r.slot] : match >= copy_trust;
         if (use && copy_on == 1) {  // adaptive: the length with the best expected tokens per ms, or MTP
           const int k = copy_pol.choose(match, n, L);
           use = k > 0;
@@ -1695,16 +1968,7 @@ struct Scheduler {
         i--;
         continue;
       }
-      bool ok = true;
-      while ((int)s.blocks.size() < need) {
-        int b = alloc_block(next_block_hint(s.blocks));
-        if (b < 0 && running.size() > i + 1) {  // out of blocks: preempt the newest sequence not yet planned
-          preempt(victim(i));
-          continue;
-        }
-        if (b < 0) { ok = false; break; }
-        s.blocks.push_back(b);
-      }
+      const bool ok = reserve_pages(i, need);
       if (!ok && running.size() == 1) {  // alone, and evicting the whole prefix cache did not make room
         finish(i, "error: KV pool exhausted");
         break;
@@ -1714,7 +1978,7 @@ struct Scheduler {
       if (spec && !s.cdraft.empty()) std::copy(s.cdraft.begin(), s.cdraft.end(), s.tokens.begin() + s.computed + 1);
       who.push_back((int)i);
       counts.push_back(n);
-      Qwen35::SeqWork sw{s.slot, &s.blocks, s.computed, s.tokens.data() + s.computed, n, spec};
+      typename Model::SeqWork sw{s.slot, &s.blocks, s.computed, s.tokens.data() + s.computed, n, spec};
       sw.tree = spec && tree_for(s) && n == tree_nodes && !(gen_need(s) > 0 && gen_need(s) < kMaxBlock);
       if (spec && s.req.temperature > 0) {
         sw.temp = s.req.temperature;
@@ -1738,7 +2002,7 @@ struct Scheduler {
       std::vector<size_t> ord(work.size());
       for (size_t j = 0; j < ord.size(); j++) ord[j] = j;
       std::stable_partition(ord.begin(), ord.end(), [&](size_t j) { return work[j].spec; });
-      std::vector<Qwen35::SeqWork> w2;
+      std::vector<typename Model::SeqWork> w2;
       std::vector<int> who2, counts2;
       for (size_t j : ord) { w2.push_back(work[j]); who2.push_back(who[j]); counts2.push_back(counts[j]); }
       work.swap(w2);
@@ -1766,15 +2030,15 @@ struct Scheduler {
     }
     if (d) {
       // Drafter: enter last step's committed rows into its context, then draft every greedy decoding sequence.
-      std::vector<Drafter::CtxRow> ctx;
-      std::vector<Drafter::BlockSeq> blocks;
+      std::vector<typename ExternalDraft::CtxRow> ctx;
+      std::vector<typename ExternalDraft::BlockSeq> blocks;
       for (size_t j = 0; j < who.size(); j++) {
         Seq& s = running[who[j]];
         ctx.insert(ctx.end(), s.pend.begin(), s.pend.end());
         s.pend.clear();
         if (work[j].spec) dblk[j] = (int)blocks.size();
         if (work[j].spec)  // the last field: rows to draft (SPEC_FILL sequences verify more than L)
-          blocks.push_back({s.slot, s.computed, s.tokens[s.computed], m.seq_start.ptr<int>()[j], work[j].tree, work[j].n,
+          blocks.push_back({s.slot, s.computed, s.tokens[s.computed], m.seq_start.template ptr<int>()[j], work[j].tree, work[j].n,
                             work[j].tree ? 0 : std::max(L, work[j].n)});
       }
       Enc e(g, cb);
@@ -1783,7 +2047,7 @@ struct Scheduler {
       if (m.n_tree && tree_gpu) {
         std::vector<std::array<int, 4>> ts;
         for (size_t j = 0; j < who.size(); j++)
-          if (work[j].tree) ts.push_back({dblk[j] * L, m.seq_start.ptr<int>()[j], work[j].pos0, work[j].n});
+          if (work[j].tree) ts.push_back({dblk[j] * L, m.seq_start.template ptr<int>()[j], work[j].pos0, work[j].n});
         d->encode_tree(e, ts, tree_params, L);
       }
       e.end();
@@ -1798,14 +2062,14 @@ struct Scheduler {
     if (mtp) {
       // MTP head: draft L - 1 tokens per speculated sequence into its verify rows, then the PLE n-gram ids of those
       // rows from the drafts. Context rows' next tokens: the prompt's for prefill rows (the GPU fills verify rows').
-      std::vector<Mtp::DraftSeq> ds;
+      std::vector<typename NativeMtp::DraftSeq> ds;
       std::vector<std::array<int, 2>> h2;
       int maxn = 1;
       bool folded = mtp->fold;
       last_prompt.assign(who.size(), 0);
       for (size_t j = 0; j < who.size(); j++) {
         Seq& s = running[who[j]];
-        const int r0 = m.seq_start.ptr<int>()[j], p0 = work[j].pos0;
+        const int r0 = m.seq_start.template ptr<int>()[j], p0 = work[j].pos0;
         if (work[j].spec && s.cdraft.empty()) ds.push_back({s.slot, &s.blocks, s.computed, s.tokens[s.computed], r0});
         if (work[j].spec && s.cdraft.empty()) folded &= s.mtp_fold;
         last_prompt[j] = !work[j].spec && s.computed + counts[j] == (int)s.tokens.size() && s.req.temperature <= 0;
@@ -1814,7 +2078,7 @@ struct Scheduler {
         h2.push_back({p0 >= 1 ? s.tokens[p0 - 1] : 0, p0 >= 2 ? s.tokens[p0 - 2] : 0});
         for (int k = 0; k < counts[j]; k++) {
           const int p = p0 + k;
-          mtp->next.ptr<int>()[r0 + k] = !work[j].spec && p + 1 < (int)s.tokens.size() ? s.tokens[p + 1] : 0;
+          mtp->next.template ptr<int>()[r0 + k] = !work[j].spec && p + 1 < (int)s.tokens.size() ? s.tokens[p + 1] : 0;
         }
       }
       Enc e(g, cb);
@@ -1842,8 +2106,8 @@ struct Scheduler {
         if (!work[j].tree) continue;
         Seq& s = running[who[j]];
         const int r = dblk[j];
-        DraftOut o{d->cand.ptr<int>(), d->unary.ptr<float>(), d->hp.ptr<uint16_t>(), d->pred_cb.ptr<uint16_t>(),
-                   d->succ_cb.ptr<uint16_t>(), r * L, L};
+        DraftOut o{d->cand.template ptr<int>(), d->unary.template ptr<float>(), d->hp.template ptr<uint16_t>(), d->pred_cb.template ptr<uint16_t>(),
+                   d->succ_cb.template ptr<uint16_t>(), r * L, L};
         Tree t;
         build_tree(o, s.tokens[s.computed], tree_params, t);
         m.set_tree((int)j, s.computed, t);
@@ -1864,11 +2128,11 @@ struct Scheduler {
     }
     if (d) {
       // Prefill rows are all committed: enter them into the drafter context now, so snapshots include them.
-      std::vector<Drafter::CtxRow> ctx;
+      std::vector<typename ExternalDraft::CtxRow> ctx;
       for (size_t j = 0; j < who.size(); j++) {
         Seq& s = running[who[j]];
         if (!s.spec_ok || work[j].spec) continue;
-        int r0 = m.seq_start.ptr<int>()[j];
+        int r0 = m.seq_start.template ptr<int>()[j];
         for (int k = 0; k < counts[j]; k++) ctx.push_back({r0 + k, s.computed + k, s.slot});
       }
       Enc e(g, cb);
@@ -1907,21 +2171,7 @@ struct Scheduler {
     for (id<MTLCommandBuffer> c : m.early)
       if (c.error) err = c.error;
     m.early.clear();
-    if (err) {  // snapshots published this step hold no valid state: drop them (Codex review R01)
-      for (int id : pending_snaps)
-        if (cache.nodes.count(id) && cache.nodes[id].snapshot >= 0) {
-          free_slots.push_back(cache.nodes[id].snapshot);
-          cache.nodes[id].snapshot = -1;
-          snapshot_count--;
-        }
-    }
-    if (err && stateless) {  // every node is a resume point: drop those this step was writing (and their subtrees)
-      std::vector<int> bad(pending_nodes.begin(), pending_nodes.end());
-      std::sort(bad.begin(), bad.end(), std::greater<int>());  // children have larger ids than their parents
-      for (int id : bad) drop_subtree(id);
-    }
-    pending_nodes.clear();
-    pending_snaps.clear();
+    settle_snapshots(err != nil);
     if (err) {
       fprintf(stderr, "step failed: %s\n", err.localizedDescription.UTF8String);
       for (int i = (int)running.size() - 1; i >= 0; i--) finish(i, "error");
@@ -1933,14 +2183,14 @@ struct Scheduler {
       long bad_fix = 0, bad_all = 0, rows = 0;
       for (size_t j = 0; j < who.size(); j++) {
         Seq& s = running[who[j]];
-        const int r0 = m.seq_start.ptr<int>()[j], p0 = work[j].pos0, n = counts[j];
+        const int r0 = m.seq_start.template ptr<int>()[j], p0 = work[j].pos0, n = counts[j];
         std::vector<int> t{p0 >= 2 ? s.tokens[p0 - 2] : 0, p0 >= 1 ? s.tokens[p0 - 1] : 0};
-        for (int k = 0; k < n; k++) t.push_back(m.tok.ptr<int>()[r0 + k]);  // the drafts, for verify rows
+        for (int k = 0; k < n; k++) t.push_back(m.tok.template ptr<int>()[r0 + k]);  // the drafts, for verify rows
         std::vector<int> ref((size_t)n * nh);
         m.ngram.ids(t.data() + 2, p0, n, ref.data());
         for (int k = 0; k < n * nh; k++) {
-          bad_fix += m.ple_ids_buf.ptr<int>()[(size_t)r0 * nh + k] != ref[k];
-          bad_all += mtp->ids_chk.ptr<int>()[(size_t)r0 * nh + k] != ref[k];
+          bad_fix += m.ple_ids_buf.template ptr<int>()[(size_t)r0 * nh + k] != ref[k];
+          bad_all += mtp->ids_chk.template ptr<int>()[(size_t)r0 * nh + k] != ref[k];
         }
         rows += n;
       }
@@ -1954,8 +2204,8 @@ struct Scheduler {
       Seq& s = running[who[j]];
       std::string why;
       if (work[j].spec) {
-        int c = m.commit.ptr<int>()[j], r0 = m.seq_start.ptr<int>()[j];
-        const int* tp = m.tpath.buf ? m.tpath.ptr<int>() + j * kMaxBlock : nullptr;
+        int c = m.commit.template ptr<int>()[j], r0 = m.seq_start.template ptr<int>()[j];
+        const int* tp = m.tpath.buf ? m.tpath.template ptr<int>() + j * kMaxBlock : nullptr;
         if (d) for (int k = 0; k < c; k++) s.pend.push_back({r0 + (work[j].tree ? tp[k] : k), s.computed + k, s.slot});
         if (work[j].tree) {
           tree_cycles++;
@@ -1990,17 +2240,17 @@ struct Scheduler {
         }
         if (debug) {
           fprintf(stderr, "  id%llu commit %d:", (unsigned long long)s.req.id, c);
-          for (int k = 0; k < c; k++) fprintf(stderr, " %d", m.emit.ptr<int>()[j * kMaxBlock + k]);
+          for (int k = 0; k < c; k++) fprintf(stderr, " %d", m.emit.template ptr<int>()[j * kMaxBlock + k]);
           fprintf(stderr, " | drafts:");
-          for (int k = 0; k < counts[j]; k++) fprintf(stderr, " %d", m.tok.ptr<int>()[r0 + k]);
+          for (int k = 0; k < counts[j]; k++) fprintf(stderr, " %d", m.tok.template ptr<int>()[r0 + k]);
           fprintf(stderr, "\n");
         }
-        if (s.req.temperature > 0 && m.vhost.ptr<int>()[j] >= 0) {
+        if (s.req.temperature > 0 && m.vhost.template ptr<int>()[j] >= 0) {
           // The row's nucleus lay beyond the GPU's K candidates (top_k off): its token is sampled here, from the full
           // logits, under the same contract (exact). The emitted placeholder is replaced; MTP folded from it, so not.
-          const int row = m.vhost.ptr<int>()[j];
-          m.emit.ptr<int>()[j * kMaxBlock + row] =
-              sampling::sample(m.logits.ptr<uint16_t>() + (size_t)(m.out_base.ptr<int>()[j] + row) * m.cfg.vocab,
+          const int row = m.vhost.template ptr<int>()[j];
+          m.emit.template ptr<int>()[j * kMaxBlock + row] =
+              sampling::sample(m.logits.template ptr<uint16_t>() + (size_t)(m.out_base.template ptr<int>()[j] + row) * m.cfg.vocab,
                                m.cfg.vocab, s.req.temperature, s.req.top_p, s.req.top_k, s.rng);
           s.mtp_fold = false;
           s.spec_host_rows++;
@@ -2009,15 +2259,15 @@ struct Scheduler {
         if (s.req.temperature > 0) stat_spec_sampled_rows += c;
         std::vector<int> lp_rows;  // logprobs: committed token k is scored by verify row k (chains only, tree_for)
         if (s.req.logprobs >= 0)
-          for (int k = 0; k < c; k++) lp_rows.push_back(m.out_base.ptr<int>()[j] + (work[j].tree ? tp[k] : k));
+          for (int k = 0; k < c; k++) lp_rows.push_back(m.out_base.template ptr<int>()[j] + (work[j].tree ? tp[k] : k));
         if (s.req.grammar) {  // structured output: the committed tokens must pass the grammar (src/grammar.h)
-          const int* e = m.emit.ptr<int>() + j * kMaxBlock;
+          const int* e = m.emit.template ptr<int>() + j * kMaxBlock;
           const bool sampled = s.req.temperature > 0;
           const int ok = s.req.grammar->advance(e, c, s.req.stop_ids, sampled);
           if (sampled && s.req.grammar->active) s.spec_ok = false;  // from here one token per step, Matcher::sample
           if (ok < c) {  // token `ok` is rejected (sampled: or follows </think>): its row, under the grammar, decides
             std::vector<int> fix(e, e + ok);
-            fix.push_back(sample(m.logits.ptr<uint16_t>() + (size_t)(m.out_base.ptr<int>()[j] + ok) * m.cfg.vocab, s));
+            fix.push_back(sample(m.logits.template ptr<uint16_t>() + (size_t)(m.out_base.template ptr<int>()[j] + ok) * m.cfg.vocab, s));
             stat_grammar_fix++;
             s.mtp_fold = false;  // the GPU folded its next draft from the token just replaced
             if (deliver(s, fix.data(), (int)fix.size(), why, lp_rows.data())) done.push_back({who[j], why});
@@ -2025,7 +2275,7 @@ struct Scheduler {
             continue;
           }
         }
-        if (deliver(s, m.emit.ptr<int>() + j * kMaxBlock, c, why, lp_rows.data())) done.push_back({who[j], why});
+        if (deliver(s, m.emit.template ptr<int>() + j * kMaxBlock, c, why, lp_rows.data())) done.push_back({who[j], why});
         continue;
       }
       s.computed += counts[j];
@@ -2033,10 +2283,10 @@ struct Scheduler {
       if (s.prefilling()) continue;
       s.resumed = false;
       if (s.req.prefill_only) { done.push_back({who[j], "stop"}); continue; }  // a context: computed, nothing to sample
-      int out = m.out_base.ptr<int>()[j];
+      int out = m.out_base.template ptr<int>()[j];
       int t = ((d || mtp) && s.req.temperature <= 0 && !s.req.grammar && !s.req.processed())
-                  ? m.pred.ptr<int>()[out]
-                  : sample(m.logits.ptr<uint16_t>() + (size_t)out * m.cfg.vocab, s);
+                  ? m.pred.template ptr<int>()[out]
+                  : sample(m.logits.template ptr<uint16_t>() + (size_t)out * m.cfg.vocab, s);
       if (deliver(s, &t, 1, why, &out)) done.push_back({who[j], why});
     }
     // Decode-only steps (no prefill rows, no restores or snapshot copies) time the block choice.
@@ -2067,12 +2317,7 @@ struct Scheduler {
         }
       }
     }
-    for (size_t j = 0; j < who.size(); j++) {  // decode snapshots: a step that ended on a boundary (finishers: finish)
-      Seq& s = running[who[j]];
-      if (s.req.gen_snap && snap_gen > 0 && s.decoding() && s.computed % KV_BLOCK == 0 &&
-          (s.computed % snap_gen == 0 || s.computed - s.last_snap >= snap_gen / 2))
-        s.snap_due = true;
-    }
+    for (size_t j : who) flag_decode_snapshot(running[j]);  // finishers handled in finish()
     std::sort(done.begin(), done.end(), [](auto& a, auto& b) { return a.first > b.first; });
     for (auto& [i, why] : done) finish(i, why);
     for (uint64_t id : rollback)  // structured output: re-queue to recompute the state up to the last valid token
@@ -2089,3 +2334,5 @@ struct Scheduler {
     return true;
   }
 };
+
+using Scheduler = SchedulerFor<Qwen35, SpillTier, Drafter, Mtp>;

@@ -465,3 +465,22 @@ tokens (worst gap 0.375) and steps without the split are byte-identical. What hi
 split step, logits checks have no trees, and a comparison of two servers' token streams stops at the first near-tie.
 The check that found it scores every generated token against the reference model, teacher-forced on the stream's own
 output. Not re-run on the M4 Pro or the M6.
+
+## GLM-5.3-Flash native port (2026-11-28)
+
+The GLM experiments used a 64-GPU-core M5 Ultra with 256 GiB unified memory and macOS 27.2.1. The target was the
+same full GLM-5.3-Flash-oQ4e-mtp checkpoint in each comparison. GLM's MLA/DSA and KDA use the shared scheduler's
+32-token pages and separate recurrent state slots. Grouped Metal residency fixed a startup failure while reading
+the 45-layer checkpoint. A normal process started with 170.32 GiB of Metal allocations at a small test context.
+
+The first paged NAX index and attention kernels were tested with the same synthetic code prompts, 32,768 input
+tokens and 1,024 generated tokens per request, no cache hits, no drafter and a 512-token prefill step.
+Both builds used tiled projections. The single-stream first token arrived in 71.84 s with the reference DSA and
+64.28 s with tiled DSA; generation increased from 13.54 to 15.86 tok/s. The four-stream wall time fell from
+386.24 to 316.97 s. Later changes to the decode indexer, KDA recurrence and QA8 were separate experiments.
+
+The INT8 MLA page stores a scale per token. With BF16 index data retained, it occupies 384,384 bytes for all
+11 sparse trunk layers versus 563,200 bytes for BF16 MLA, a 31.75% reduction. FP32 KDA snapshots are separate.
+Four short streams matched their cold outputs when reusing the prefix in RAM and after the SSD tier was reopened.
+An explicit session offload restored 96 tokens and matched the RAM and cold continuations. The 384-token QA8
+fixture recorded 126 INT8 kernel calls on routed expert matrices from the original packed checkpoint.

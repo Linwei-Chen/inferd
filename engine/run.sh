@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Start, stop or inspect inferd + the OpenAI front end on one port.
-#   run.sh start --model 27b|27b-8bit|flash-next|<dir> [--draft <dir>|none] [--port 8300] [--agents N] [--context N]
+#   run.sh start --model 27b|27b-8bit|flash-next|<dir> [--draft <dir>|mtp|none] [--port 8300] [--agents N] [--context N]
 #                [--kv GiB] [--snapshots N] [--spill <dir>|off] [--exact] [--dry-run]
 #                               named start: a model name resolves, with its drafter, to the first complete copy in
 #                               INFERD_MODELS (default ~/models, where install.sh downloads), the Hugging Face cache,
@@ -102,6 +102,7 @@ elif [[ ${1:-} == start ]]; then
   done
   for v in o_model o_draft o_spill; do  # ~ (unexpanded after --opt=) and relative paths are the caller's
     [[ ${(P)v} == '~'/* ]] && typeset $v="$HOME/${${(P)v}#'~'/}"
+    [[ $v == o_draft && ${(P)v} == mtp ]] && continue
     [[ $v != o_model && ${(P)v} != (|none|off|/*) ]] && typeset $v="${${:-$ORIG_PWD/${(P)v}}:a}"
   done
   [[ $o_model == */* && $o_model != /* ]] && o_model=${${:-$ORIG_PWD/$o_model}:a}
@@ -136,7 +137,7 @@ elif [[ ${1:-} == start ]]; then
   fi
   if [[ $o_draft == none ]]; then
     DRAFT=
-    (( ${MI_MTP:-0} )) && MTP=0
+    MTP=0
   elif [[ -n $o_draft ]]; then
     DRAFT=$o_draft
   elif [[ -z ${DRAFT:-} && -n $MNAME && -n ${MI_DRAFT_DIR:-} ]]; then
@@ -281,7 +282,7 @@ int_in max_ctx "$MAXCTX" 256 16777216
 
 [[ -n ${MODEL:-} ]] || die "set MODEL to the checkpoint directory (e.g. MODEL=~/models/Qwen3.8-27B-4bit)"
 (( ${mmiss:-0} )) || [[ -d $MODEL && -f $MODEL/config.json ]] || need "MODEL=$MODEL is not a checkpoint directory (no config.json)${mhint:-}"
-(( ${dmiss:-0} )) || [[ -z ${DRAFT:-} || -f $DRAFT/config.json ]] || need "DRAFT=$DRAFT is not a drafter directory (no config.json)${dhint:-}"
+(( ${dmiss:-0} )) || [[ -z ${DRAFT:-} || $DRAFT == mtp || -f $DRAFT/config.json ]] || need "DRAFT=$DRAFT is not a drafter directory (no config.json)${dhint:-}"
 [[ -x build/inferd && -f build/core.metallib ]] || need "build/inferd or its metallib is missing: run ./build.sh"
 if [[ -f build/BUILD-INFO ]]; then  # a release tarball (tools/package.sh): its kernels are for one macOS major
   built=$(sed -n 's/^macos_target //p' build/BUILD-INFO) host=${INFERD_MACOS:-${$(sw_vers -productVersion)%%.*}}
@@ -297,7 +298,7 @@ if (( NAMED )); then  # what a named start resolved to, for the dry run and the 
   [[ -n ${SPILL_DIR:-} ]] && spill="$SPILL_DIR (${SPILL_GIB:-64} GiB)"
   kvs="$KV GiB"; [[ $KV == 0 ]] && kvs="auto"
   [[ -n $DRAFT ]] && drafter=$DRAFT || drafter=none
-  [[ $mtp != 0 ]] && drafter="the checkpoint's MTP head (MTP=$mtp)"
+  [[ $DRAFT == mtp || $mtp != 0 ]] && drafter="the checkpoint's MTP head"
   env_line="INFERD_HOME=${(q-)PWD} DRAFT=${(q-)DRAFT}"
   [[ -n ${MTP:-} ]] && env_line+=" MTP=$MTP"
   [[ -n ${SPILL_DIR:-} ]] && env_line+=" SPILL_DIR=${(q-)SPILL_DIR} SPILL_GIB=${SPILL_GIB:-64}"

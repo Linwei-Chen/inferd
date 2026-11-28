@@ -195,11 +195,11 @@ template [[host_name("gdn_replay_s16")]] kernel void gdn_replay<bfloat>(device c
 
 
 // dst[i, :] = src[rows[i], :]. grid (cols, n).
-struct GatherArgs { int cols; };
+struct SpecGatherArgs { int cols; };
 kernel void gather_rows(device const bfloat* src [[buffer(0)]],
                         device const int* rows [[buffer(1)]],
                         device bfloat* dst [[buffer(2)]],
-                        constant GatherArgs& p [[buffer(3)]],
+                        constant SpecGatherArgs& p [[buffer(3)]],
                         uint2 gid [[thread_position_in_grid]]) {
   if ((int)gid.x >= p.cols) return;
   dst[(size_t)gid.y * p.cols + gid.x] = src[(size_t)rows[gid.y] * p.cols + gid.x];

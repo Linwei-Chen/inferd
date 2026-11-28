@@ -74,9 +74,64 @@ struct Sum64 {
   }
 };
 
-struct SpillTier {
+struct QwenSpillLayout {
   Qwen35& m;
   Drafter* d;
+
+  size_t kv_bytes() const { return m.kv_bytes((size_t)KV_BLOCK * m.cfg.hkv * m.cfg.dh); }
+  size_t sc_bytes() const { return m.kv8 ? (size_t)KV_BLOCK * m.cfg.hkv * 4 : 0; }
+  size_t conv_bytes() const { return (size_t)(m.cfg.conv_k - 1) * m.cfg.conv_dim() * 2; }
+  size_t ssm_bytes() const { return (size_t)m.cfg.lhv * m.cfg.ldv * m.cfg.ldk * (m.state_bf16 ? 2 : 4); }
+  size_t ring_bytes() const { return d ? d->slot_ring_bytes() : 0; }
+  size_t block_bytes() const { return m.kc.size() * 2 * (kv_bytes() + sc_bytes()); }
+  size_t state_bytes() const { return m.conv_state.size() * (conv_bytes() + ssm_bytes()) + (d ? d->nl * 2 * ring_bytes() : 0); }
+
+  std::string geometry() const {
+    char geo[200];
+    snprintf(geo, sizeof geo, "kv8 %d block %zu state %zu kv_block %d planes format 2 (checksummed) w4a8 %s", (int)m.kv8,
+             block_bytes(), state_bytes(), KV_BLOCK, getenv("W4A8") ? getenv("W4A8") : "default");
+    if (m.kv4) snprintf(geo + strlen(geo), sizeof geo - strlen(geo), " kv4 rot %d", m.kv4_rot);
+    if (m.state_bf16) snprintf(geo + strlen(geo), sizeof geo - strlen(geo), " state bf16");
+    return geo;
+  }
+
+  // The regions of one block (all layers' K, V, scales) and of one state slot, in file order: f(ptr, bytes).
+  template <class F> void block_regions(int b, F&& f) {
+    // Head planes (Qwen35::kv_ns): a block is one contiguous run per kv head in each tensor.
+    const int H = m.cfg.hkv;
+    const size_t kb = kv_bytes() / H, sb = sc_bytes() / H, ns = m.kv_ns();
+    for (size_t l = 0; l < m.kc.size(); l++)
+      for (int h = 0; h < H; h++) {
+        const size_t slot = h * ns + (size_t)b * KV_BLOCK;
+        f(m.kc[l].ptr<char>() + slot * kb / KV_BLOCK, kb);
+        f(m.vc[l].ptr<char>() + slot * kb / KV_BLOCK, kb);
+        if (sb) {
+          f(m.ks[l].ptr<char>() + slot * 4, sb);
+          f(m.vs[l].ptr<char>() + slot * 4, sb);
+        }
+      }
+  }
+  template <class F> void state_regions(int slot, F&& f) {
+    const size_t cs = conv_bytes(), ss = ssm_bytes();
+    for (size_t i = 0; i < m.conv_state.size(); i++) {
+      f(m.conv_state[i].ptr<char>() + (size_t)slot * cs, cs);
+      f(m.ssm_state[i].ptr<char>() + (size_t)slot * ss, ss);
+    }
+    if (d) {
+      const size_t rb = ring_bytes();
+      for (int l = 0; l < d->nl; l++) {
+        f(d->kr[l].ptr<char>() + (size_t)slot * rb, rb);
+        f(d->vr[l].ptr<char>() + (size_t)slot * rb, rb);
+      }
+    }
+  }
+
+};
+
+// Disk lifecycle is common to model families. The layout supplies the exact byte ranges of one logical page
+// and of the model-specific recurrent state recorded at that prefix.
+template <class Layout> struct SpillTierFor {
+  Layout layout;
   std::string dir;
   size_t quota, used = 0;
   struct Entry {
@@ -144,8 +199,11 @@ struct SpillTier {
 
   // The tier lives in <SPILL_DIR>/inferd-spill, which it owns: only that subdirectory is ever cleared or removed, so a
   // mistaken SPILL_DIR (a home or project directory) cannot be deleted (Codex review F04, 2026-11-01).
-  SpillTier(Qwen35& m, Drafter* d, const std::string& base, double gib, const std::string& identity = "")
-      : m(m), d(d), dir(base + "/inferd-spill"), quota((size_t)(gib * (1ull << 30))) {
+  SpillTierFor(Qwen35& m, Drafter* d, const std::string& base, double gib, const std::string& identity = "")
+      : SpillTierFor(Layout{m, d}, base, gib, identity) {}
+
+  SpillTierFor(Layout regions, const std::string& base, double gib, const std::string& identity)
+      : layout(std::move(regions)), dir(base + "/inferd-spill"), quota((size_t)(gib * (1ull << 30))) {
     persist = getenv("SPILL_PERSIST") && atoi(getenv("SPILL_PERSIST"));
     // One engine per tier: an exclusive lock beside the directory (inside it would be deleted by a clear), held for the
     // engine's lifetime (the kernel releases it if the process dies).
@@ -158,12 +216,7 @@ struct SpillTier {
               strerror(errno));
       exit(1);
     }
-    char geo[200];
-    snprintf(geo, sizeof geo, "kv8 %d block %zu state %zu kv_block %d planes format 2 (checksummed) w4a8 %s", (int)m.kv8,
-             block_bytes(), state_bytes(), KV_BLOCK, getenv("W4A8") ? getenv("W4A8") : "default");
-    if (m.kv4) snprintf(geo + strlen(geo), sizeof geo - strlen(geo), " kv4 rot %d", m.kv4_rot);  // (KV8 manifests unchanged)
-    if (m.state_bf16) snprintf(geo + strlen(geo), sizeof geo - strlen(geo), " state bf16");  // (fp32 manifests unchanged)
-    const std::string manifest = identity + "\n" + geo + "\n";
+    const std::string manifest = identity + "\n" + layout.geometry() + "\n";
     if (persist && slurp(dir + "/MANIFEST") == manifest) {
       recover();
       return;
@@ -184,7 +237,10 @@ struct SpillTier {
       f << manifest;
     }
   }
-  ~SpillTier() {
+  SpillTierFor(const SpillTierFor&) = delete;
+  SpillTierFor& operator=(const SpillTierFor&) = delete;
+
+  ~SpillTierFor() {
     if (!persist) std::filesystem::remove_all(dir);
     if (lock_fd >= 0) close(lock_fd);  // releases the flock
   }
@@ -279,50 +335,14 @@ struct SpillTier {
   }
   static constexpr uint64_t kSeed = 1469598103934665603ull;
 
-  size_t kv_bytes() const { return m.kv_bytes((size_t)KV_BLOCK * m.cfg.hkv * m.cfg.dh); }
-  size_t sc_bytes() const { return m.kv8 ? (size_t)KV_BLOCK * m.cfg.hkv * 4 : 0; }
-  size_t conv_bytes() const { return (size_t)(m.cfg.conv_k - 1) * m.cfg.conv_dim() * 2; }
-  size_t ssm_bytes() const { return (size_t)m.cfg.lhv * m.cfg.ldv * m.cfg.ldk * (m.state_bf16 ? 2 : 4); }
-  size_t ring_bytes() const { return d ? d->slot_ring_bytes() : 0; }
-  size_t block_bytes() const { return m.kc.size() * 2 * (kv_bytes() + sc_bytes()); }
-  size_t state_bytes() const { return m.conv_state.size() * (conv_bytes() + ssm_bytes()) + (d ? d->nl * 2 * ring_bytes() : 0); }
+  size_t block_bytes() const { return layout.block_bytes(); }
+  size_t state_bytes() const { return layout.state_bytes(); }
 
   bool has(uint64_t h) const { return entries.count(h) != 0; }
   std::string path(char kind, uint64_t h) const {
     char b[32];
     snprintf(b, sizeof b, "/%c%016llx", kind, (unsigned long long)h);
     return dir + b;
-  }
-
-  // The regions of one block (all layers' K, V, scales) and of one state slot, in file order: f(ptr, bytes).
-  template <class F> void block_regions(int b, F&& f) {
-    // Head planes (Qwen35::kv_ns): a block is one contiguous run per kv head in each tensor.
-    const int H = m.cfg.hkv;
-    const size_t kb = kv_bytes() / H, sb = sc_bytes() / H, ns = m.kv_ns();
-    for (size_t l = 0; l < m.kc.size(); l++)
-      for (int h = 0; h < H; h++) {
-        const size_t slot = h * ns + (size_t)b * KV_BLOCK;
-        f(m.kc[l].ptr<char>() + slot * kb / KV_BLOCK, kb);
-        f(m.vc[l].ptr<char>() + slot * kb / KV_BLOCK, kb);
-        if (sb) {
-          f(m.ks[l].ptr<char>() + slot * 4, sb);
-          f(m.vs[l].ptr<char>() + slot * 4, sb);
-        }
-      }
-  }
-  template <class F> void state_regions(int slot, F&& f) {
-    const size_t cs = conv_bytes(), ss = ssm_bytes();
-    for (size_t i = 0; i < m.conv_state.size(); i++) {
-      f(m.conv_state[i].ptr<char>() + (size_t)slot * cs, cs);
-      f(m.ssm_state[i].ptr<char>() + (size_t)slot * ss, ss);
-    }
-    if (d) {
-      const size_t rb = ring_bytes();
-      for (int l = 0; l < d->nl; l++) {
-        f(d->kr[l].ptr<char>() + (size_t)slot * rb, rb);
-        f(d->vr[l].ptr<char>() + (size_t)slot * rb, rb);
-      }
-    }
   }
 
   // Write / read a file of regions through a 64 MiB staging buffer (large sequential I/O, no page cache). The file
@@ -468,13 +488,13 @@ struct SpillTier {
     };
     for (size_t i = 0; i < blocks.size(); i++) {
       if (block_refs.count(e.bh[i])) continue;
-      if (!write_file(path('b', e.bh[i]), [&](auto f) { block_regions(blocks[i], f); })) { rollback(); return false; }
+      if (!write_file(path('b', e.bh[i]), [&](auto f) { layout.block_regions(blocks[i], f); })) { rollback(); return false; }
       block_refs[e.bh[i]] = 0;
       created.push_back(e.bh[i]);
       used += bfile();
       written += bfile();
     }
-    if (!write_file(path('s', h), [&](auto f) { state_regions(slot, f); })) { rollback(); return false; }
+    if (!write_file(path('s', h), [&](auto f) { layout.state_regions(slot, f); })) { rollback(); return false; }
     used += sfile();
     written += sfile();
     if (persist) {  // the token file last, renamed into place: its presence implies the state and blocks are complete
@@ -523,13 +543,13 @@ struct SpillTier {
     const uint64_t eh = e.h;
     for (size_t i = 0; i < blocks.size(); i++) {
       if (blocks[i] < 0) continue;
-      if (!read_file(path('b', e.bh[i]), [&](auto f) { block_regions(blocks[i], f); })) {
+      if (!read_file(path('b', e.bh[i]), [&](auto f) { layout.block_regions(blocks[i], f); })) {
         drop_users(e.bh[i]);  // a bad block file: every entry through it would restore wrong KV
         return false;
       }
       read_bytes += bfile();
     }
-    if (!read_file(path('s', eh), [&](auto f) { state_regions(slot, f); })) {
+    if (!read_file(path('s', eh), [&](auto f) { layout.state_regions(slot, f); })) {
       if (entries.count(eh)) drop(eh);
       return false;
     }
@@ -548,3 +568,5 @@ struct SpillTier {
     for (uint64_t h : users) drop(h);
   }
 };
+
+using SpillTier = SpillTierFor<QwenSpillLayout>;

@@ -60,6 +60,7 @@ struct Drafter {
 };
 #define SPILL_HOST_TEST
 #include "../src/spill.h"
+#include "../src/glm5_next_spill.h"
 
 extern "C" const char* __asan_default_options() { return "exitcode=99"; }
 static int fails = 0, total = 0;
@@ -95,6 +96,77 @@ static void flip_byte(const std::string& p, long off) {
   fclose(f);
 }
 
+static void glm_spill_test(const std::string& base, bool kv8) {
+  // 实际 GLM 几何，一路状态、三页。使用可复现的合成值，避免加载模型或外置盘。
+  using G = glm5_next::SpillLayout;
+  using Tier = SpillTierFor<G>;
+  static_assert(G::block_tokens == KV_BLOCK);
+  std::vector<std::vector<char>> storage;
+  std::vector<glm5_next::SpillPlane> pages, slots;
+  auto plane = [&](auto& planes, int count, size_t bytes) {
+    auto& raw = storage.emplace_back(count * bytes);
+    planes.push_back({raw.data(), bytes});
+  };
+  constexpr bool has_mtp = true;
+  for (int i = 0; i < 11 + has_mtp; ++i) {
+    plane(pages, 3, kv8 ? G::latent8_bytes : G::latent_bytes);
+    plane(pages, 3, G::index_bytes);
+    plane(pages, 3, G::index_bytes);
+    plane(pages, 3, G::pool_bytes);
+    if (kv8) plane(pages, 3, G::latent_scale_bytes);
+  }
+  for (int i = 0; i < 34; ++i) {
+    plane(slots, 1, G::conv_bytes);
+    plane(slots, 1, G::kda_bytes);
+  }
+  G layout(3, 1, has_mtp, pages, slots, 11, 34, kv8);
+  CHECK(layout.block_bytes() == 12 * G::sparse_block_bytes(kv8), "GLM cache budget includes all page planes");
+  for (size_t i = 0; i < storage.size(); ++i)
+    for (size_t j = 0; j < storage[i].size(); ++j)
+      storage[i][j] = static_cast<char>((i * 31 + j * 13 + j / 257) & 255);
+
+  auto block_sum = [&](int block) {
+    Sum64 sum;
+    layout.block_regions(block, [&](const char* p, size_t n) { sum.add(p, n); });
+    return sum.done();
+  };
+  auto state_sum = [&]() {
+    Sum64 sum;
+    layout.state_regions(0, [&](const char* p, size_t n) { sum.add(p, n); });
+    return sum.done();
+  };
+  const auto b0 = block_sum(0), b1 = block_sum(1), b2 = block_sum(2), state = state_sum();
+  auto t2 = toks(2, 19), fork = t2;
+  fork.back()++;
+  const auto h = chain_hash(t2), hf = chain_hash(fork);
+  setenv("SPILL_PERSIST", "1", 1);
+  {
+    Tier disk(layout, base, 1.0, "synthetic GLM checkpoint");
+    CHECK(disk.spill(h, t2, {0, 1}, 0), "GLM block and KDA state spill");
+    const size_t wrote = disk.bytes_w;
+    CHECK(disk.spill(h, t2, {0, 1}, 0) && disk.bytes_w == wrote, "GLM same prefix does not write twice");
+    CHECK(disk.spill(hf, fork, {0, 2}, 0), "GLM fork spill");
+    CHECK(disk.bytes_w - wrote == disk.bfile() + disk.sfile() + disk.tfile(2) && disk.block_refs.size() == 3,
+          "GLM fork only writes its private page and its new snapshot");
+  }
+  for (auto& b : storage) std::fill(b.begin(), b.end(), 0);
+  {
+    Tier disk(layout, base, 1.0, "synthetic GLM checkpoint");
+    CHECK(disk.n_recovered == 2, "GLM recovers both snapshots across reopen");
+    uint64_t found = 0;
+    const auto* e = disk.lookup(fork, 0, 2, &found);
+    CHECK(e && found == hf && disk.load(*e, {1, 2}, 0), "GLM restores a shared-prefix fork to different physical pages");
+    CHECK(block_sum(1) == b0 && block_sum(2) == b2 && state_sum() == state, "GLM MLA/index/KDA byte-for-byte roundtrip");
+    const auto* prev = disk.lookup(t2, 0, 2, &found);
+    CHECK(prev && found == h && disk.load(*prev, {-1, 0}, 0) && block_sum(0) == b1 && block_sum(1) == b0,
+          "GLM restores suffix only while retaining its hot prefix");
+    flip_byte(disk.path('s', h), 100);
+    CHECK(!disk.load(disk.entries.at(h), {-1, -1}, 0) && !disk.has(h) && disk.has(hf),
+          "GLM rejects a corrupt KDA state without losing the other fork");
+  }
+  unsetenv("SPILL_PERSIST");
+}
+
 int main() {
   char tmpl[] = "/tmp/spill_test.XXXXXX";
   std::string base = mkdtemp(tmpl);
@@ -112,8 +184,8 @@ int main() {
     m.wipe();
     CHECK(st.load(st.entries.at(h3), {4, 5, 6}, 2), "load");
     CHECK(same_block(m, ref, 4, 0) && same_block(m, ref, 6, 2), "restored KV equals spilled KV");
-    CHECK(!memcmp(m.ssm_state[1].b.data() + 2 * st.ssm_bytes(), ref.ssm_state[1].b.data() + 1 * st.ssm_bytes(),
-                  st.ssm_bytes()), "restored state equals spilled state");
+    CHECK(!memcmp(m.ssm_state[1].b.data() + 2 * st.layout.ssm_bytes(), ref.ssm_state[1].b.data() + 1 * st.layout.ssm_bytes(),
+                  st.layout.ssm_bytes()), "restored state equals spilled state");
     // 2. a corrupted block file fails the restore and drops the entry
     flip_byte(st.path('b', st.entries[h3].bh[1]), 5);
     CHECK(!st.load(st.entries.at(h3), {4, 5, 6}, 2), "corrupt block rejected");
@@ -271,6 +343,8 @@ int main() {
       CHECK(data_files(st.dir) == 0, "short write: partial files removed");
     }
   }
+  glm_spill_test(base, false);
+  glm_spill_test(base, true);
   std::filesystem::remove_all(base);
   printf("spill_test: %d/%d passed\n", total - fails, total);
   return fails != 0;

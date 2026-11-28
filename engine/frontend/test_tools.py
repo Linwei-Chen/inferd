@@ -4,7 +4,7 @@
 import ast, json, os, re, unittest, uuid
 
 _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "serve.py")
-_WANT = {"TOOL_OPEN", "_TOOL_RE", "_PARAM_RE", "_param_types", "parse_tool_calls", "_template_messages",
+_WANT = {"TOOL_OPEN", "_TOOL_RE", "_PARAM_RE", "_GLM_TOOL_RE", "_GLM_NAME_RE", "_GLM_ARG_RE", "_param_types", "parse_tool_calls", "_template_messages",
          "parse_stop", "_first_stop", "cut_at_stop", "StopMatcher"}
 _tree = ast.parse(open(_SRC).read())
 _nodes = [n for n in _tree.body if (isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in _WANT)
@@ -74,6 +74,28 @@ class ToolCalls(unittest.TestCase):
         self.assertEqual(out[1]["content"], "")
         self.assertEqual(msgs[1]["tool_calls"][0]["function"]["arguments"], "{\"command\": \"pwd\"}")  # not mutated
         self.assertIs(out[2], msgs[2])
+
+
+class GlmToolCalls(unittest.TestCase):
+    def test_parallel_typed_calls(self):
+        text = "正在查询。\n<tool_call>web_search<arg_key>query</arg_key><arg_value>42</arg_value>" \
+               "<arg_key>limit</arg_key><arg_value>3</arg_value></tool_call><tool_call>close</tool_call>"
+        content, calls = parse(text, TOOLS, glm=True)
+        self.assertEqual(content, "正在查询。")
+        self.assertEqual([c["function"]["name"] for c in calls], ["web_search", "close"])
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"query": "42", "limit": 3})
+        self.assertEqual(json.loads(calls[1]["function"]["arguments"]), {})
+
+    def test_unfinished_and_bad_payload(self):
+        for text in ("<tool_call>close", "<tool_call>close<arg_key>x</arg_key></tool_call>"):
+            self.assertEqual(parse(text, TOOLS, glm=True), (text, []))
+
+    def test_json_nested_and_whitespace_in_strings(self):
+        text = "<tool_call>shell<arg_key>command</arg_key><arg_value>  line 1\nline 2\n</arg_value>" \
+               "<arg_key>opts</arg_key><arg_value>{\"x\": [false, null]}</arg_value></tool_call>"
+        _, calls = parse(text, TOOLS, glm=True)
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]),
+                         {"command": "  line 1\nline 2\n", "opts": {"x": [False, None]}})
 
 
 def stream(pieces, stops, keep=False):

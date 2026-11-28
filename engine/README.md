@@ -64,6 +64,8 @@ so an 8-bit checkpoint is refused for `27b`. The dry run and the start print the
 are reported as notes. `install.sh --download` forces `hf download` into the models directory. JSON is read with
 JavaScript for Automation (`osascript`), so the search needs no Python.
 
+For GLM-5.3-Flash checkpoint setup, MTP, DFlash2 and memory sizing, see [the GLM guide](../docs/GLM.md).
+
 **API:** a drop-in for vLLM's OpenAI-compatible server ([docs/API-COMPAT.md](../docs/API-COMPAT.md): every vLLM endpoint
 and request field, and what inferd does with each). `/v1/chat/completions` and `/v1/completions` (streaming and not,
 `n` choices, `logprobs` / `top_logprobs`, penalties, `min_p`, `logit_bias`, `min_tokens`, `stop_token_ids`, tools with

@@ -12,6 +12,9 @@ It includes code adapted from oMLX (https://github.com/jundot/omlx), Copyright 2
 the Apache License, Version 2.0: engine/kernels/qa8.metal (the QA8 int8-activation prefill GEMM) is a modified
 adaptation of oMLX's oq_a8_qmm_t_nax_v8 kernel and its Stage-A activation quantizer (oq_a8_nax.metal, oq_a8.metal,
 fast.py at v0.7.4.dev1, commit 4213c32). Licence, source files and the list of changes: engine/third_party/omlx/.
+engine/kernels/glm5_next_nax.metal adapts oMLX v0.7.0's GLM DSA indexer and sparse MLA kernels via mlx-serve
+(https://github.com/ddalcu/mlx-serve, Copyright 2026 David Dalcu). It adds indexing through physical pages
+and input rows from independent inference slots. The derived kernels are covered by the Apache License, Version 2.0.
 
 Benchmark results in docs/, results/ and reports/ include third-party measurements and published figures; each is
 attributed where it appears. Model weights are not distributed with this repository and carry their own licences.

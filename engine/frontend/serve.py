@@ -43,12 +43,13 @@ ap.add_argument("--model", required=True)
 ap.add_argument("--socket", default="/tmp/inferd.sock", help="inferd's Unix socket (run.sh: an owner-only directory)")
 ap.add_argument("--host", default="127.0.0.1", help="anything but loopback requires INFERD_API_KEY")
 ap.add_argument("--port", type=int, default=8300)
-ap.add_argument("--name", default="qwen3.8-27b",
+ap.add_argument("--name",
                 help="served model name(s), comma-separated (vLLM's --served-model-name): the first is the id")
 ap.add_argument("--max-model-len", type=int, default=int(os.environ.get("INFERD_MAX_MODEL_LEN") or 0),
                 help="the engine's context cap (run.sh: INFERD_MAX_MODEL_LEN); 0: unknown")
 args = ap.parse_args()
-SERVED = [n.strip() for n in args.name.split(",") if n.strip()] or ["qwen3.8-27b"]
+name_explicit = args.name is not None
+SERVED = [n.strip() for n in (args.name or "").split(",") if n.strip()] or ["qwen3.8-27b"]
 args.name = SERVED[0]
 def _version():
     """GET /version: a release tarball's build/BUILD-INFO "version" line, else this checkout's release."""
@@ -115,7 +116,17 @@ class LIM:  # service-wide budgets (Codex review R02, R12), all checked before t
 tok = AutoTokenizer.from_pretrained(args.model)
 # Stop ids: generation_config.json when the checkpoint has one, else config.json (e.g. mlx-community Qwen3.5-9B).
 _cfg_path = next(p for p in (f"{args.model}/generation_config.json", f"{args.model}/config.json") if os.path.exists(p))
-gen_cfg = json.load(open(_cfg_path))
+with open(f"{args.model}/config.json") as f:
+    model_cfg = json.load(f)
+if _cfg_path.endswith("generation_config.json"):
+    with open(_cfg_path) as f:
+        gen_cfg = json.load(f)
+else:
+    gen_cfg = model_cfg
+GLM5_NEXT = model_cfg.get("model_type") == "glm5_next"
+if GLM5_NEXT and not name_explicit:
+    args.name = os.path.basename(os.path.normpath(args.model))
+    SERVED = [args.name]
 
 
 def _gen_default(key, ok):
@@ -132,6 +143,8 @@ def _gen_default(key, ok):
 DEFAULT_TOP_K = int(_gen_default("top_k", lambda v: v == int(v) and 0 <= v <= 1 << 20) or 0)
 SPEC_CANDIDATES = 64  # the engine's speculative candidates per row (SPEC_TOPK; src/sampling.h kSpecTopK)
 DEFAULT_TOP_P = float(_gen_default("top_p", lambda v: 0 < v <= 1) or 1.0)
+_glm_temperature = _gen_default("temperature", lambda v: 0 <= v <= 2)
+DEFAULT_TEMPERATURE = float(_glm_temperature) if GLM5_NEXT and _glm_temperature is not None else 0.7
 eos = gen_cfg.get("eos_token_id", gen_cfg.get("text_config", {}).get("eos_token_id", []))
 _end = [tok.convert_tokens_to_ids(t) for t in ("<|im_end|>", "<|eot|>", "<end_of_turn>", "<turn|>") if t in tok.get_vocab()]
 STOP = sorted(set(i for i in (eos if isinstance(eos, list) else [eos]) + _end if i is not None))
@@ -185,7 +198,8 @@ import structured  # response_format: JSON extraction, schema validation, retrie
 def vision():
     global _vision
     if _vision is None:
-        has = any("vision_tower." in k for f in glob.glob(f"{args.model}/*.index.json")
+        prefixes = ("vision_model.", "vision_tower.", "model.visual.") if GLM5_NEXT else ("vision_tower.",)
+        has = any(k.startswith(prefixes) for f in glob.glob(f"{args.model}/*.index.json")
                   for k in json.load(open(f))["weight_map"])
         if not has:
             raise ValueError("this checkpoint has no vision tower; images are not supported")
@@ -473,6 +487,9 @@ async def _http_error(req, e):  # unknown routes, wrong methods: OpenAI-style JS
 TOOL_OPEN = "<tool_call>"
 _TOOL_RE = re.compile(r"<tool_call>\s*<function=([^>\s]+)>(.*?)</function>\s*(?:</tool_call>|$)", re.S)
 _PARAM_RE = re.compile(r"<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>", re.S)
+_GLM_TOOL_RE = re.compile(r"<tool_call>((?:(?!<tool_call>|</tool_call>).)*)</tool_call>", re.S)
+_GLM_NAME_RE = re.compile(r"\s*([\w.:-]+)")
+_GLM_ARG_RE = re.compile(r"\s*<arg_key>([^<>]+)</arg_key>\s*<arg_value>(.*?)</arg_value>", re.S)
 
 
 def _param_types(tools):
@@ -485,15 +502,29 @@ def _param_types(tools):
     return out
 
 
-def parse_tool_calls(text, tools=None):
+def parse_tool_calls(text, tools=None, *, glm=False):
     """-> (content before the first call or None, [OpenAI tool_calls]). No markup: (text, [])."""
     i = text.find(TOOL_OPEN)
     if i < 0:
         return text, []
     types, calls = _param_types(tools), []
-    for m in _TOOL_RE.finditer(text, i):
-        name, schema, arguments = m.group(1), types.get(m.group(1), {}), {}
-        for k, v in _PARAM_RE.findall(m.group(2)):
+    for m in (_GLM_TOOL_RE if glm else _TOOL_RE).finditer(text, i):
+        if glm:
+            payload = m[1]
+            fn = _GLM_NAME_RE.match(payload)
+            if fn is None:
+                continue
+            name = fn[1]
+            pairs, cursor = [], fn.end()
+            while (kv := _GLM_ARG_RE.match(payload, cursor)) is not None:
+                pairs.append((kv[1].strip(), kv[2]))
+                cursor = kv.end()
+            if payload[cursor:].strip() or any(not key for key, _ in pairs):
+                continue  # incomplete or malformed GLM call
+        else:
+            name, pairs = m[1], _PARAM_RE.findall(m[2])
+        schema, arguments = types.get(name, {}), {}
+        for k, v in pairs:
             if schema.get(k) != "string":  # numbers, booleans, arrays, objects arrive as JSON text
                 try:
                     v = json.loads(v)
@@ -664,6 +695,13 @@ def render(body):
     tools = body.get("tools")
     body = {**body, "messages": _template_messages(body["messages"])}
     force = body.get("_force")  # tool_choice required / named: the call's opening markup, thinking off
+    if GLM5_NEXT:
+        effort = normalize_effort(kw.get("reasoning_effort") or "max")
+        if effort == "none":
+            kw["enable_thinking"], effort = False, "max"
+        if effort not in ("low", "high", "max"):
+            raise ValueError("GLM-5.3-Flash reasoning_effort must be none, low, high or max")
+        kw["reasoning_effort"] = effort
     if force:
         kw["enable_thinking"] = False
     thinking = kw.get("enable_thinking", True)
@@ -686,6 +724,9 @@ def render(body):
                 "embeds": base64.b64encode(emb).decode()}, thinking
     text = tok.apply_chat_template(body["messages"], tools=tools, add_generation_prompt=agp, tokenize=False,
                                    **extra, **kw)
+    # GLM 的原始模板总是打开 <think>。显式关思考时，在输入中闭合这个段。
+    if GLM5_NEXT and agp and not thinking and text.endswith("<think>"):
+        text += THINK_END
     if force:
         text += force
     out = {"tokens": encode_cached(text)}
@@ -693,6 +734,8 @@ def render(body):
         end = text.find(_SEG, 1)
         if end > 0:
             out["snap_at"] = [len(encode_cached(text[:end]))]
+    elif GLM5_NEXT and (end := text.find("<|user|>")) > 0:
+        out["snap_at"] = [len(encode_cached(text[:end]))]
     return out, thinking
 
 
@@ -701,6 +744,7 @@ def render(body):
 # is split before each <|im_start|> (a special token, which the tokenizer splits out before BPE, so the pieces encode
 # independently) and each piece's ids are cached: a turn encodes only its new messages.
 _SEG = "<|im_start|>"
+_GLM_TURN = re.compile(r"<\|(?:system|user|assistant|observation)\|>")
 _seg_cache = {}  # piece -> (ids as array('i'), retained bytes), least recently used first
 _seg_bytes = 0
 _SEG_MAX_BYTES = LIM.tokcache  # INFERD_TOKCACHE_MB
@@ -721,7 +765,11 @@ def encode_cached(text):
     out = []
     i = 0
     while i < len(text):
-        j = text.find(_SEG, i + 1)
+        if GLM5_NEXT:
+            match = _GLM_TURN.search(text, i + 1)
+            j = match.start() if match else -1
+        else:
+            j = text.find(_SEG, i + 1)
         j = len(text) if j < 0 else j
         piece = text[i:j]
         with _seg_lock:
@@ -788,9 +836,9 @@ def drain_split(split, state, tail):
 # launch from it with "inferd": {"context": id}: the front end renders the context's messages before the request's, so
 # the context is an exact token prefix and the engine resumes from its snapshot. The effort is part of the rendered
 # system prompt (Qwen3.x templates), so each effort is its own variant, computed (once) the first time it is used.
-EFFORTS = ("none", "low", "medium", "xhigh")
+EFFORTS = ("none", "low", "high", "max", "medium", "xhigh") if GLM5_NEXT else ("none", "low", "medium", "xhigh")
 _SENT = "\x00inferd-context-end\x00"
-_TURN_MARKERS = (_SEG, "<start_of_turn>", "<|turn>")
+_TURN_MARKERS = ("<|user|>",) if GLM5_NEXT else (_SEG, "<start_of_turn>", "<|turn>")
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 contexts = {}          # id -> record (see create_context)
 _ctx_locks = {}        # id -> [asyncio.Lock, holders + waiters]: one lifecycle step per context at a time; reclaimed
@@ -1260,11 +1308,17 @@ async def preprocess(fn, *a, **kw):
     return await asyncio.shield(work)
 
 
+def normalize_effort(effort):
+    # 同一种模板档位共用一个上下文变体。
+    return {"medium": "high", "xhigh": "max"}.get(effort, effort) if GLM5_NEXT else effort
+
+
 def effort_kwargs(effort):
-    """'none' | 'low' | 'medium' | 'xhigh' -> chat_template_kwargs."""
+    """Translate API effort into the current checkpoint's template fields."""
     if effort not in EFFORTS:
         raise ApiError(400, f"effort must be one of {', '.join(EFFORTS)}", "invalid_effort")
-    return {"enable_thinking": False} if effort == "none" else {"enable_thinking": True, "reasoning_effort": effort}
+    return {"enable_thinking": False} if effort == "none" else {
+        "enable_thinking": True, "reasoning_effort": normalize_effort(effort)}
 
 
 def body_effort(body, default=None):
@@ -1272,15 +1326,15 @@ def body_effort(body, default=None):
     pol = body.get("inferd") or {}
     if pol.get("effort") is not None:
         effort_kwargs(pol["effort"])
-        return pol["effort"]
+        return normalize_effort(pol["effort"])
     kw = {**{k: body[k] for k in ("enable_thinking", "reasoning_effort") if k in body},
           **(body.get("chat_template_kwargs") or {})}
     if kw.get("enable_thinking") is False:
         return "none"
     if "reasoning_effort" in kw:
-        return kw["reasoning_effort"]
+        return normalize_effort(kw["reasoning_effort"])
     if "enable_thinking" in kw:
-        return "xhigh"  # the template's default
+        return "max" if GLM5_NEXT else "xhigh"
     return default
 
 
@@ -1679,7 +1733,9 @@ async def chat(req: Request):
         return e.response()
     xr = _request_id(req, body)
     tc = v_tool_choice(body)  # required / a named function: the reply opens with the call's markup (thinking off)
-    if tc == "required":
+    if GLM5_NEXT and tc not in (None, "none"):
+        body["_force"] = TOOL_OPEN + ("" if tc == "required" else tc)
+    elif tc == "required":
         body["_force"] = TOOL_OPEN + "\n"  # not "<function=": a prefix that ends inside a token invents names
     elif tc not in (None, "none"):
         body["_force"] = f"{TOOL_OPEN}\n<function={tc}>\n"
@@ -2021,7 +2077,7 @@ async def complete(body, prompts=None):
     top_k = int(given("top_k", default=DEFAULT_TOP_K))
     stop_ids = sorted(set(([] if body.get("ignore_eos") else STOP) + user_stop_ids))  # ignore_eos: vLLM's field
     gen = {"max_tokens": int(given("max_tokens", "max_completion_tokens", default=4096 if chat else 16)),
-           "temperature": float(given("temperature", default=0.7)), "top_p": float(given("top_p", default=DEFAULT_TOP_P)),
+           "temperature": float(given("temperature", default=DEFAULT_TEMPERATURE)), "top_p": float(given("top_p", default=DEFAULT_TOP_P)),
            "top_k": max(0, top_k), "stop": stop_ids}
     if body.get("seed") is not None:
         gen["seed"] = int(body["seed"])
@@ -2275,7 +2331,7 @@ async def complete(body, prompts=None):
                     if state["pend"]:
                         yield piece({"content": state["pend"]})
                     if state["tool"] is not None:  # tool calls go out whole, as one final delta
-                        _, calls = parse_tool_calls(state["tool"], tools)
+                        _, calls = parse_tool_calls(state["tool"], tools, glm=GLM5_NEXT)
                         if calls:
                             calls = keep_calls(calls)
                             yield piece({"tool_calls": [dict(c, index=k) for k, c in enumerate(calls)]})
@@ -2429,7 +2485,7 @@ async def complete(body, prompts=None):
         if force:
             text = force + text
         if tools:
-            text, calls = parse_tool_calls(text, tools)
+            text, calls = parse_tool_calls(text, tools, glm=GLM5_NEXT)
             calls = keep_calls(calls)
         if echo:
             text = echo + (text or "")
