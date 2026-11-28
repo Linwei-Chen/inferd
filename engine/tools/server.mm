@@ -548,6 +548,7 @@ static int serve_glm(Gpu& g, const Checkpoint& ck, const char* path, sigset_t te
     std::string identity = DiskTier::content_id(ck.dir) + (native_mtp ? "\nGLM MTP shifted v1" : "\nGLM trunk");
     identity += "\nGLM prefill numerics " + std::to_string(model.prefill_tiles) + std::to_string(model.dsa_tiles) +
                 std::to_string(model.kda_tiles) + std::to_string(model.qa8_prefill);
+    if (model.batched_heads) identity += "\nGLM batched head projections";
     if (draft) identity += "\nDFlash2 " + DiskTier::content_id(draft->dir) +
                            " bits " + (getenv("DRAFT_BITS") ? getenv("DRAFT_BITS") : "4");
     disk = std::make_unique<DiskTier>(model.spill_layout(), dir, quota, identity);
@@ -558,8 +559,9 @@ static int serve_glm(Gpu& g, const Checkpoint& ck, const char* path, sigset_t te
          blocks, streams, slots, context, g.dev.currentAllocatedSize / gib);
   printf("inferd: GLM MLA cache %s, %zu bytes per page; DSA index BF16, KDA state FP32\n",
          kv8 ? "INT8" : "BF16", model.kv_block_bytes());
-  printf("inferd: GLM compute: NAX projections %s, NAX DSA %s, QA8 eligible prefill linears %s\n",
-         model.prefill_tiles ? "on" : "off", model.dsa_tiles ? "on" : "off", model.qa8_prefill ? "on" : "off");
+  printf("inferd: GLM compute: NAX projections %s, NAX DSA %s, batched heads %s, QA8 eligible prefill linears %s\n",
+         model.prefill_tiles ? "on" : "off", model.dsa_tiles ? "on" : "off", model.batched_heads ? "on" : "off",
+         model.qa8_prefill ? "on" : "off");
   if (model.speculates())
     printf("inferd: GLM %s, up to %d draft tokens per verification\n",
            native_mtp ? "MTP" : "DFlash2", model.speculation_width() - 1);

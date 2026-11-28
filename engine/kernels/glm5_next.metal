@@ -580,6 +580,16 @@ kernel void glm5_next_dsa_select(
 }
 
 struct GlmLinearArgs { uint input, output, bits, head_count; };
+struct GlmHeadLayout { uint rows, heads, width, pack; };
+
+kernel void glm5_next_head_layout(
+    device const bfloat* source [[buffer(0)]], device bfloat* result [[buffer(1)]],
+    constant GlmHeadLayout& p [[buffer(2)]], uint3 item [[thread_position_in_grid]]) {
+    const size_t by_token = (size_t(item.y) * p.heads + item.z) * p.width + item.x;
+    const size_t by_head = (size_t(item.z) * p.rows + item.y) * p.width + item.x;
+    if (p.pack) result[by_head] = source[by_token];
+    else result[by_token] = source[by_head];
+}
 
 kernel void glm5_next_router_mat(
     device const bfloat* x [[buffer(0)]], device const float* w [[buffer(1)]],

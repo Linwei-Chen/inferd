@@ -484,3 +484,11 @@ The INT8 MLA page stores a scale per token. With BF16 index data retained, it oc
 Four short streams matched their cold outputs when reusing the prefix in RAM and after the SSD tier was reopened.
 An explicit session offload restored 96 tokens and matched the RAM and cold continuations. The 384-token QA8
 fixture recorded 126 INT8 kernel calls on routed expert matrices from the original packed checkpoint.
+
+A separate diagnostic loaded each of the 45 layers in turn and profiled the same 2,304-token input with one Metal
+command buffer per dispatch. The reference query and output projections across attention heads took 1,097.85 ms
+of GPU time. With `GLM_BATCHED_HEAD=1`, the matrix kernels took 20.15 ms and layout transforms took 24.73 ms.
+The reference path and the batched path both agreed with the independent MLX path on the top token. The first ten
+logits by rank shared 8 and 9 tokens with the MLX path respectively. Reference-to-native KL was 8.54e-6 and
+2.12e-5 respectively. This measures the two projections during a layer-by-layer diagnostic. The end-to-end server
+benefit remains to be measured on resident weights.

@@ -154,6 +154,7 @@ struct NativeText {
   static constexpr uint32_t ah = Shape::q_heads, ad = Shape::head_dim, latent_width = Shape::kv_rank;
   static constexpr uint32_t iw = Shape::index_dim, ih = Shape::index_heads;
   static constexpr uint32_t pick_width = Shape::index_topk + Shape::index_pool - 1;
+  static constexpr int head_tile_rows = 512;
 
   Gpu& g;
   int pages, slots, max_tokens, max_sequences, max_context, max_pools, max_logits;
@@ -162,6 +163,7 @@ struct NativeText {
   const bool kv8;
   const bool qa8_prefill;
   const bool kda_tiles;
+  const bool batched_heads;
   uint64_t qa8_calls = 0;
   float eps, hc_eps, decay_floor, glu_cap, route_scale;
   QLinear embed, head;
@@ -181,6 +183,7 @@ struct NativeText {
   BufRef route_logits, expert_indices, route_weights, expert_gate, expert_up, expert_act, expert_down;
   BufRef expert_sorted_x, expert_offsets, expert_permutation, expert_inverse;
   BufRef qa8_activations, qa8_scales;
+  BufRef head_input, head_output;
 
   // layer_count 只由原生诊断工具使用，正常加载使用完整的检查点。
   NativeText(Gpu& g, const Checkpoint& ck, int pages, int slots, int max_tokens, int max_sequences, int max_context,
@@ -190,7 +193,8 @@ struct NativeText {
         prefill_tiles(g.nax && getenv("GLM_NAX_PREFILL") && atoi(getenv("GLM_NAX_PREFILL"))),
         dsa_tiles(g.nax && getenv("GLM_NAX_DSA") && atoi(getenv("GLM_NAX_DSA"))), kv8(kv8),
         qa8_prefill(g.nax && getenv("QA8") && atoi(getenv("QA8")) > 0),
-        kda_tiles(getenv("GLM_KDA_PREFILL") && atoi(getenv("GLM_KDA_PREFILL")) > 0) {
+        kda_tiles(getenv("GLM_KDA_PREFILL") && atoi(getenv("GLM_KDA_PREFILL")) > 0),
+        batched_heads(g.nax && getenv("GLM_BATCHED_HEAD") && atoi(getenv("GLM_BATCHED_HEAD")) > 0) {
     const Weights validated(ck);
     if (pages < 1 || slots < 1 || max_tokens < 1 || max_sequences < 1 || max_sequences > max_tokens ||
         max_sequences > slots || max_context < 32 || layer_count < 0 || layer_count > Shape::layers ||
@@ -252,6 +256,11 @@ struct NativeText {
       const size_t width = std::max(Shape::dense_inter, Shape::experts_per_token * Shape::hidden);
       qa8_activations = g.alloc(size_t(max_tokens) * width);
       qa8_scales = g.alloc(size_t(max_tokens) * (width / 64) * 2 * sizeof(float));
+    }
+    if (batched_heads) {
+      const size_t scratch = size_t(std::min(max_tokens, head_tile_rows)) * ah * latent_width * sizeof(uint16_t);
+      head_input = g.alloc(scratch);
+      head_output = g.alloc(scratch);
     }
 
     const std::string base = "language_model.";
@@ -377,7 +386,31 @@ struct NativeText {
     linear(e, a.o, tmp1, branch, T);
   }
 
-  static void head_linear(Enc& e, const Stacked& w, const BufRef& in, const BufRef& out, int T) {
+  void head_linear(Enc& e, const Stacked& w, const BufRef& in, const BufRef& out, int T) {
+    if (batched_heads && T >= 64 && w.bits == 8) {
+      const int K = w.input, N = w.output;
+      const int one = 1, heads = ah;
+      const int64_t weight_stride = int64_t(N) * K / 4, scale_stride = int64_t(N) * K / 64;
+      auto pipeline = g.pso_fc("mlx_qmm_b8_glm_heads", {{40, false}});
+      for (int begin = 0; begin < T; begin += head_tile_rows) {
+        const int rows = std::min(head_tile_rows, T - begin);
+        struct { uint32_t rows, heads, width, pack; } layout{uint32_t(rows), ah, w.input, 1};
+        e.k("glm5_next_head_layout").buf(0, in.at(size_t(begin) * ah * K * sizeof(uint16_t)))
+            .buf(1, head_input).args(2, layout);
+        e.threads(S3(K, rows, ah), S3(128));
+        const int64_t input_stride = int64_t(rows) * K;
+        e.k(pipeline).buf(0, w.packed).buf(1, w.scales).buf(2, w.biases).buf(3, head_input).buf(4, head_output)
+            .args(5, K).args(6, N).args(7, rows).args(8, one).args(9, heads).args(10, input_stride)
+            .args(11, one).args(12, heads).args(13, weight_stride).args(14, scale_stride).args(15, scale_stride);
+        e.groups(S3(N / 64, (rows + 63) / 64, ah), S3(128));
+        layout.width = w.output;
+        layout.pack = 0;
+        e.k("glm5_next_head_layout").buf(0, head_output)
+            .buf(1, out.at(size_t(begin) * ah * N * sizeof(uint16_t))).args(2, layout);
+        e.threads(S3(N, rows, ah), S3(128));
+      }
+      return;
+    }
     e.k("glm5_next_head_mat").buf(0, in).buf(1, w.packed).buf(2, w.scales).buf(3, w.biases).buf(4, out)
         .args(5, MatRows{w.input, w.output, w.bits, ah});
     e.groups(S3((w.output + 3) / 4, T, ah), S3(128));
